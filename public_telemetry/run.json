@@ -3,7 +3,7 @@
   "day_n": 1,
   "event_count": 40,
   "genesis_date": "2026-12-19",
-  "git_sha": "genesis",
+  "git_sha": "4594654",
   "head_hash": "32017eeb48df29f4044703b4179c5ea906ec6e4049bb9aecee3b7447f0fa2fb4",
   "latest_tick_seq": 40
 }
