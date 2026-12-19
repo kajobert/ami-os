@@ -238,10 +238,24 @@ def run_tick(
         if not task:
             with conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE vgl.kernel_state SET active_mode = 'sleep' WHERE id = 1"
+                    "UPDATE vgl.kernel_state SET active_mode = 'sleep', last_tick_at = now() WHERE id = 1"
                 )
                 cur.execute(
-                    "INSERT INTO vgl.tick_journal (mode, outcome, summary) VALUES ('sleep', 'IDLE', 'No pending tasks') RETURNING tick_seq"
+                    """
+                    SELECT 1 FROM vgl.tick_journal
+                    WHERE outcome = 'IDLE' AND created_at >= now() - interval '1 hour'
+                    LIMIT 1
+                    """
+                )
+                recent_idle = cur.fetchone()
+                if recent_idle:
+                    cur.execute("SELECT COALESCE(max(tick_seq), 0) FROM vgl.tick_journal")
+                    tick_seq = cur.fetchone()[0]
+                    conn.commit()
+                    shutil.rmtree(stage_root, ignore_errors=True)
+                    return {"tick_seq": tick_seq, "outcome": "IDLE_SKIPPED"}
+                cur.execute(
+                    "INSERT INTO vgl.tick_journal (mode, outcome, summary) VALUES ('sleep', 'IDLE', 'Hourly heartbeat') RETURNING tick_seq"
                 )
                 tick_seq = cur.fetchone()[0]
                 cur.execute("SELECT vgl.compute_homeostasis_shadow(%s, 0.0)", (tick_seq,))

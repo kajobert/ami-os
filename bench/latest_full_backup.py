@@ -25,7 +25,7 @@ from amikernel.providers import OfflineProvider, OfflineViolationError, RecordRe
 CONTRACT = {
     "name": "backup.find_latest_full@v1",
     "input_schema": {"backups": "list"},
-    "output_schema": {"latest_id": "object" if False else "string"},
+    "output_schema": {"latest_id": ["string", "null"]},
 }
 
 DEV_CASE = {
@@ -44,6 +44,7 @@ HELD_OUT_CASES: list[dict[str, Any]] = [
     {"id": "h-02", "input": {"backups": [{"id": "x2", "ts": "2026-12-05T00:00:00Z", "status": "failed"}, {"id": "x1", "ts": "2026-12-04T00:00:00Z", "status": "complete"}]}, "expected": "x1"},
     {"id": "h-03", "input": {"backups": [{"id": "z9", "ts": "2026-12-10T12:00:00Z", "status": "complete"}, {"id": "z1", "ts": "2026-12-02T12:00:00Z", "status": "complete"}]}, "expected": "z9"},
     {"id": "h-04", "input": {"backups": [{"id": "tie-a", "ts": "2026-12-06T00:00:00Z", "status": "complete"}, {"id": "tie-b", "ts": "2026-12-06T00:00:00Z", "status": "complete"}]}, "expected": "tie-b"},
+    {"id": "h-04b", "input": {"backups": [{"id": "tie-b", "ts": "2026-12-06T00:00:00Z", "status": "complete"}, {"id": "tie-a", "ts": "2026-12-06T00:00:00Z", "status": "complete"}]}, "expected": "tie-b"},
     {"id": "h-05", "input": {"backups": []}, "expected": None},
     {"id": "h-06", "input": {"backups": [{"id": "only-inc", "ts": "2026-12-07T00:00:00Z", "status": "partial"}]}, "expected": None},
     {"id": "h-07", "input": {"backups": [{"id": "m1", "ts": "2026-12-01T00:00:00Z", "status": "complete"}, {"id": "m2", "ts": "2026-12-08T00:00:00Z", "status": "running"}, {"id": "m3", "ts": "2026-12-07T23:59:59Z", "status": "complete"}]}, "expected": "m3"},
@@ -106,6 +107,7 @@ def run_replay_benchmark() -> int:
             # Verify OfflineProvider is never called
             try:
                 out = _run_skill(gen_dir / "bin" / matched["slug"], case["input"], state_dir)
+                validate_contract_io(CONTRACT, task_input=case["input"], task_output={"latest_id": out})
             except OfflineViolationError:
                 raise AssertionError("OfflineViolationError on FastPath")
             if out == case["expected"]:

@@ -1,9 +1,9 @@
 {
   "active_mode": "sleep",
   "day_n": 1,
-  "event_count": 48,
+  "event_count": 83,
   "genesis_date": "2026-12-19",
   "git_sha": "c25dba9",
-  "head_hash": "a1db38c2a0ed68243225446c414b9495c2a8b6d2210387786f2cd27f35b124e5",
-  "latest_tick_seq": 47
+  "head_hash": "c25ba5578597593f413151552ae9e6987f7eda6d90c419b580841ef8985cbfea",
+  "latest_tick_seq": 82
 }

@@ -76,8 +76,16 @@ def export_telemetry(
     events_file = out_path / "events.jsonl"
 
     prev_hash = "0" * 64
+    last_idle_hour: str | None = None
     lines: list[str] = []
     for r in ticks:
+        outcome_str = str(r[2])
+        created_str = str(r[6])
+        if outcome_str == "IDLE":
+            hour_bucket = created_str[:13]
+            if hour_bucket == last_idle_hour:
+                continue
+            last_idle_hour = hour_bucket
         ev: dict[str, Any] = {
             "tick_seq": int(r[0]),
             "mode": str(r[1]),
