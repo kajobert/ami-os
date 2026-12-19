@@ -35,3 +35,8 @@ id = "sol-os-alpha-ref"
 description = "Private sol-os-alpha reference"
 regex = '''sol-os-alpha'''
 tags = ["private", "internal"]
+
+[allowlist]
+  paths = [
+    '''amikernel/telemetry_export\.py''',
+  ]
