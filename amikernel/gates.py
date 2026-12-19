@@ -1,0 +1,168 @@
+"""Safety gates: budget reservation/settlement, thermal hysteresis, candidate preflight."""
+
+from __future__ import annotations
+
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+class BudgetExceededError(RuntimeError):
+    """Raised when daily or per-tick budget limit would be exceeded."""
+
+
+class ThermalThrottledError(RuntimeError):
+    """Raised when host temperature exceeds thermal gate."""
+
+
+class PreflightError(ValueError):
+    """Raised when candidate code fails preflight checks."""
+
+
+def reserve_budget(
+    conn: Any,
+    request_id: str,
+    resource: str,
+    amount: float,
+    tick_seq: int | None = None,
+    scope: str = "tick",
+) -> None:
+    """Atomically reserve budget using FOR UPDATE on budget_limits."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT daily_limit, per_tick_limit FROM vgl.budget_limits WHERE resource = %s FOR UPDATE",
+            (resource,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise BudgetExceededError(f"Unknown budget resource: {resource}")
+        daily_limit, per_tick_limit = float(row[0]), float(row[1])
+        if amount > per_tick_limit:
+            raise BudgetExceededError(
+                f"{resource} reserve {amount} exceeds per_tick_limit {per_tick_limit}"
+            )
+
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(COALESCE(actual, reserved)), 0)
+            FROM vgl.budget_ledger
+            WHERE day_utc = (now() AT TIME ZONE 'UTC')::DATE
+              AND resource = %s
+              AND status IN ('RESERVED', 'SETTLED', 'UNKNOWN')
+            """,
+            (resource,),
+        )
+        used_today = float(cur.fetchone()[0])
+        if used_today + amount > daily_limit:
+            raise BudgetExceededError(
+                f"{resource} reserve {amount} + used {used_today} exceeds daily_limit {daily_limit}"
+            )
+
+        cur.execute(
+            """
+            INSERT INTO vgl.budget_ledger (request_id, tick_seq, scope, resource, reserved, status)
+            VALUES (%s, %s, %s, %s, %s, 'RESERVED')
+            ON CONFLICT (request_id) DO NOTHING
+            """,
+            (request_id, tick_seq, scope, resource, amount),
+        )
+
+
+def settle_budget(
+    conn: Any,
+    request_id: str,
+    actual: float | None,
+    tokens_in: int = 0,
+    tokens_out: int = 0,
+    status: str = "SETTLED",
+) -> None:
+    """Midnight-safe settlement by request_id (updates existing ledger row regardless of day_utc)."""
+    if status not in ("SETTLED", "CANCELLED", "UNKNOWN"):
+        raise ValueError(f"Invalid settle status: {status}")
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE vgl.budget_ledger
+            SET actual = %s,
+                tokens_in = %s,
+                tokens_out = %s,
+                status = %s,
+                settled_at = now()
+            WHERE request_id = %s
+            """,
+            (actual, tokens_in, tokens_out, status, request_id),
+        )
+
+
+def read_max_thermal_c() -> float | None:
+    """Read max temperature in Celsius from /sys/class/thermal/thermal_zone*/temp."""
+    temps: list[float] = []
+    for p in Path("/sys/class/thermal").glob("thermal_zone*/temp"):
+        try:
+            raw = p.read_text(encoding="utf-8").strip()
+            temps.append(int(raw) / 1000.0)
+        except (OSError, ValueError):
+            continue
+    return max(temps) if temps else None
+
+
+def check_thermal_gate(
+    conn: Any,
+    temp_c: float | None = None,
+    high_c: float = 85.0,
+    low_c: float = 78.0,
+) -> tuple[bool, float | None]:
+    """Check thermal gate with 85C/78C hysteresis. Returns (throttled, temp_c)."""
+    if temp_c is None:
+        temp_c = read_max_thermal_c()
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT thermal_throttled FROM vgl.kernel_state WHERE id = 1")
+        row = cur.fetchone()
+        currently_throttled = bool(row[0]) if row else False
+
+    new_throttled = currently_throttled
+    if temp_c is not None:
+        if currently_throttled:
+            if temp_c <= low_c:
+                new_throttled = False
+        else:
+            if temp_c >= high_c:
+                new_throttled = True
+
+    if new_throttled != currently_throttled:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE vgl.kernel_state SET thermal_throttled = %s, updated_at = now() WHERE id = 1",
+                (new_throttled,),
+            )
+
+    return new_throttled, temp_c
+
+
+def preflight_candidate_code(code: str, exec_lang: str = "bash") -> None:
+    """Validate candidate code before execution (length, non-empty, shebang, bash -n)."""
+    if not code or not code.strip():
+        raise PreflightError("Candidate code is empty")
+    if len(code) > 4000:
+        raise PreflightError(f"Candidate code exceeds 4000 chars ({len(code)})")
+    first_line = code.lstrip().splitlines()[0]
+    if not first_line.startswith("#!"):
+        raise PreflightError("Candidate code must start with a shebang (#!)")
+
+    if exec_lang == "bash":
+        with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8") as tf:
+            tf.write(code)
+            tf_path = tf.name
+        try:
+            res = subprocess.run(
+                ["bash", "-n", tf_path],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode != 0:
+                raise PreflightError(f"bash -n failed: {res.stderr.strip()}")
+        finally:
+            Path(tf_path).unlink(missing_ok=True)

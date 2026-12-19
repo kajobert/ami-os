@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Secrets & credentials
+*.key
+.env
+.env.*
+openrouter.key
+secrets/
+
+# Runtime & scratch
+gen/
+stage/
+data/
+work/
+*.log
+*.tmp
+*.bak
+scratch/

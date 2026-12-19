@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AMI OS — Telemetry Time-Lapse Viewer</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>AMI OS Telemetry Viewer</h1>
+    <div id="genesis-meta" class="meta">Loading run metadata...</div>
+    <div id="chain-status" class="badge pending">Hash Chain: Pending</div>
+  </header>
+
+  <main>
+    <section class="controls">
+      <button id="btn-play">Play</button>
+      <button id="btn-pause">Pause</button>
+      <input id="scrubber" type="range" min="0" max="0" value="0">
+      <span id="tick-label">Tick: 0 / 0</span>
+    </section>
+
+    <section class="charts">
+      <div class="panel">
+        <h2>ASK Shadow Metrics</h2>
+        <canvas id="ask-chart" width="800" height="260"></canvas>
+      </div>
+      <div class="panel">
+        <h2>Event Log</h2>
+        <pre id="event-detail">No events loaded.</pre>
+      </div>
+    </section>
+  </main>
+
+  <script src="viewer.js"></script>
+</body>
+</html>

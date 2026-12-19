@@ -1,0 +1,37 @@
+title = "AMI OS Gitleaks Config"
+
+[[rules]]
+id = "openrouter-api-key"
+description = "OpenRouter API key"
+regex = '''sk-or-[A-Za-z0-9_-]{10,}'''
+tags = ["key", "openrouter"]
+
+[[rules]]
+id = "github-oauth-token"
+description = "GitHub OAuth token"
+regex = '''gho_[A-Za-z0-9]{16,}'''
+tags = ["key", "github"]
+
+[[rules]]
+id = "bearer-token"
+description = "Generic Bearer token"
+regex = '''Bearer [A-Za-z0-9._-]+'''
+tags = ["token", "bearer"]
+
+[[rules]]
+id = "tailscale-ip"
+description = "Tailscale CGNAT IPv4 address"
+regex = '''100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+'''
+tags = ["network", "tailscale"]
+
+[[rules]]
+id = "home-sol-path"
+description = "Private /home/sol path"
+regex = '''/home/sol'''
+tags = ["path", "private"]
+
+[[rules]]
+id = "sol-os-alpha-ref"
+description = "Private sol-os-alpha reference"
+regex = '''sol-os-alpha'''
+tags = ["private", "internal"]

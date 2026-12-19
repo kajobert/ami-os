@@ -1,0 +1,25 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+
+Vagrant.configure("2") do |config|
+  config.vm.box = "debian/trixie64"
+  config.vm.hostname = "ami-os-vm"
+
+  config.vm.provider "virtualbox" do |vb|
+    vb.memory = "4096"
+    vb.cpus = 4
+  end
+
+  config.vm.synced_folder "..", "/workspace"
+
+  config.vm.provision "shell", inline: <<-SHELL
+    set -euo pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y postgresql-17 postgresql-17-pgvector bubblewrap python3-psycopg jq zstd
+    sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+    if [ -f /workspace/scripts/bootstrap.sh ]; then
+      bash /workspace/scripts/bootstrap.sh
+    fi
+  SHELL
+end

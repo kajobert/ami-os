@@ -1,0 +1,30 @@
+# Lima VM configuration for AMI OS (Debian 13 + PostgreSQL 17 + pgvector + bubblewrap)
+images:
+  - location: "https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-amd64.qcow2"
+    arch: "x86_64"
+  - location: "https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-arm64.qcow2"
+    arch: "aarch64"
+
+cpus: 4
+memory: "4GiB"
+disk: "20GiB"
+
+mounts:
+  - location: "~"
+    writable: false
+  - location: "."
+    mountPoint: "/workspace"
+    writable: true
+
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -euo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y postgresql-17 postgresql-17-pgvector bubblewrap python3-psycopg jq zstd
+      sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      if [ -f /workspace/scripts/bootstrap.sh ]; then
+        bash /workspace/scripts/bootstrap.sh
+      fi

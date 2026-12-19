@@ -1,0 +1,20 @@
+[Unit]
+Description=AMI-OS Kernel Tick
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=amios
+Group=amios
+WorkingDirectory=/opt/ami-os
+Environment=AMI_STATE_DIR=/var/lib/ami-os
+Environment=AMI_PROVIDER_MODE=openrouter
+Environment=AMI_DB_DSN=dbname=amios user=amios
+Environment=AMI_OPENROUTER_KEY_FILE=/etc/ami-os/openrouter.key
+ExecStart=/opt/ami-os/amikernel/tick.sh
+TimeoutStartSec=120
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

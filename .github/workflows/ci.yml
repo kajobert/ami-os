@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        run: |
+          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz | tar -xz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --config .gitleaks.toml -v
+
+      - name: Install PostgreSQL 17, pgvector, bwrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common curl ca-certificates
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17 postgresql-17-pgvector bubblewrap python3-psycopg jq zstd
+
+      - name: Configure PostgreSQL and userns
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -c "CREATE ROLE runner SUPERUSER LOGIN;" || true
+          sudo -u postgres psql -c "CREATE ROLE amios LOGIN;" || true
+          sudo -u postgres psql -c "CREATE ROLE amios_hands LOGIN;" || true
+          sudo -u postgres psql -c "CREATE ROLE amios_viewer LOGIN;" || true
+          sudo -u postgres psql -c "CREATE DATABASE amios_test OWNER amios;" || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          chmod +x amikernel/vgl-call amikernel/tick.sh amikernel/rewind.sh amikernel/ami-task-add amikernel/screen.py scripts/*.sh scripts/*.py
+
+      - name: Check SLOC and naming
+        run: python3 scripts/check_sloc.py
+
+      - name: Run unit tests
+        run: AMI_DB_DSN="dbname=amios_test user=runner" python3 -m unittest discover -s tests -v
+
+      - name: Run replay benchmark
+        run: python3 bench/latest_full_backup.py --mode replay

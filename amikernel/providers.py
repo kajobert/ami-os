@@ -1,0 +1,266 @@
+"""Inference providers for AMI-OS: OpenRouter, Local (powercap Wh), RecordReplay, Offline."""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.request
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+class OfflineViolationError(RuntimeError):
+    """Raised when an LLM call is attempted in OfflineProvider mode."""
+
+
+@dataclass
+class InferenceResult:
+    text: str
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: float = 0.0
+    energy_wh: float | None = None
+    energy_status: str = "SETTLED"  # SETTLED or UNKNOWN
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+class InferenceProvider(ABC):
+    """Abstract base class for all inference providers."""
+
+    @abstractmethod
+    def complete(
+        self,
+        prompt: str,
+        system: str = "",
+        json_mode: bool = False,
+        max_tokens: int = 1024,
+    ) -> InferenceResult:
+        raise NotImplementedError
+
+
+class OfflineProvider(InferenceProvider):
+    """Strict 0-LLM provider that raises OfflineViolationError on any call."""
+
+    def complete(
+        self,
+        prompt: str,
+        system: str = "",
+        json_mode: bool = False,
+        max_tokens: int = 1024,
+    ) -> InferenceResult:
+        raise OfflineViolationError("Inference attempted while AMI_PROVIDER_MODE=offline")
+
+
+class OpenRouterProvider(InferenceProvider):
+    """OpenRouter /v1/chat/completions provider with decision fallback."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        base_url: str = "https://openrouter.ai/api/v1/chat/completions",
+        timeout_s: int = 60,
+    ) -> None:
+        self.api_key = api_key or os.environ.get("OPENROUTER_API_KEY", "")
+        if not self.api_key:
+            key_file = Path(os.environ.get("AMI_OPENROUTER_KEY_FILE", "/etc/ami-os/openrouter.key"))
+            try:
+                if key_file.is_file():
+                    self.api_key = key_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                pass
+        self.model = model or os.environ.get("AMI_OPENROUTER_MODEL", "openai/gpt-4o-mini")
+        self.base_url = base_url
+        self.timeout_s = timeout_s
+
+    def complete(
+        self,
+        prompt: str,
+        system: str = "",
+        json_mode: bool = False,
+        max_tokens: int = 1024,
+    ) -> InferenceResult:
+        if not self.api_key:
+            raise RuntimeError("OPENROUTER_API_KEY is not set")
+
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+        }
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+
+        req = urllib.request.Request(
+            self.base_url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            # Fallback without response_format if model rejects json_mode
+            if json_mode and exc.code in (400, 422):
+                body.pop("response_format", None)
+                req2 = urllib.request.Request(
+                    self.base_url,
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, timeout=self.timeout_s) as resp2:
+                    data = json.loads(resp2.read().decode("utf-8"))
+            else:
+                raise
+
+        text = data["choices"][0]["message"]["content"]
+        usage = data.get("usage") or {}
+        tok_in = int(usage.get("prompt_tokens", 0))
+        tok_out = int(usage.get("completion_tokens", 0))
+        cost = float(usage.get("cost", 0.0) or 0.0)
+        return InferenceResult(
+            text=text,
+            tokens_in=tok_in,
+            tokens_out=tok_out,
+            cost_usd=cost,
+            energy_wh=0.0,
+            energy_status="SETTLED",
+            raw=data,
+        )
+
+
+def _read_powercap_uj() -> int | None:
+    """Read Intel RAPL energy_uj if available."""
+    rapl = Path("/sys/class/powercap/intel-rapl:0/energy_uj")
+    try:
+        if rapl.exists():
+            return int(rapl.read_text(encoding="utf-8").strip())
+    except OSError:
+        pass
+    return None
+
+
+class LocalProvider(InferenceProvider):
+    """Local OpenAI-compatible inference provider with powercap Wh metering."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        model: str | None = None,
+        timeout_s: int = 120,
+    ) -> None:
+        self.base_url = base_url or os.environ.get(
+            "AMI_LOCAL_LLM_URL", "http://127.0.0.1:8080/v1/chat/completions"
+        )
+        self.model = model or os.environ.get("AMI_LOCAL_MODEL", "local")
+        self.timeout_s = timeout_s
+
+    def complete(
+        self,
+        prompt: str,
+        system: str = "",
+        json_mode: bool = False,
+        max_tokens: int = 1024,
+    ) -> InferenceResult:
+        uj_before = _read_powercap_uj()
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+        }
+        req = urllib.request.Request(
+            self.base_url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        uj_after = _read_powercap_uj()
+        energy_wh: float | None = None
+        energy_status = "UNKNOWN"
+        if uj_before is not None and uj_after is not None and uj_after >= uj_before:
+            energy_wh = (uj_after - uj_before) / 3_600_000_000.0
+            energy_status = "SETTLED"
+
+        text = data["choices"][0]["message"]["content"]
+        usage = data.get("usage") or {}
+        return InferenceResult(
+            text=text,
+            tokens_in=int(usage.get("prompt_tokens", 0)),
+            tokens_out=int(usage.get("completion_tokens", 0)),
+            cost_usd=0.0,
+            energy_wh=energy_wh,
+            energy_status=energy_status,
+            raw=data,
+        )
+
+
+class RecordReplayProvider(InferenceProvider):
+    """Deterministic record/replay provider backed by a JSONL fixture file."""
+
+    def __init__(self, fixture_path: str | Path, mode: str = "replay") -> None:
+        self.fixture_path = Path(fixture_path)
+        self.mode = mode
+        self._records: list[dict[str, Any]] = []
+        self._idx = 0
+        if self.mode == "replay" and self.fixture_path.exists():
+            for line in self.fixture_path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    self._records.append(json.loads(line))
+
+    def complete(
+        self,
+        prompt: str,
+        system: str = "",
+        json_mode: bool = False,
+        max_tokens: int = 1024,
+    ) -> InferenceResult:
+        if self._idx >= len(self._records):
+            raise RuntimeError(f"RecordReplayProvider exhausted at index {self._idx}")
+        rec = self._records[self._idx]
+        self._idx += 1
+        return InferenceResult(
+            text=rec.get("text", ""),
+            tokens_in=int(rec.get("tokens_in", 0)),
+            tokens_out=int(rec.get("tokens_out", 0)),
+            cost_usd=float(rec.get("cost_usd", 0.0)),
+            energy_wh=rec.get("energy_wh", 0.0),
+            energy_status=rec.get("energy_status", "SETTLED"),
+            raw=rec,
+        )
+
+
+def build_provider(mode: str | None = None) -> InferenceProvider:
+    """Factory for InferenceProvider based on AMI_PROVIDER_MODE."""
+    m = (mode or os.environ.get("AMI_PROVIDER_MODE", "openrouter")).strip().lower()
+    if m == "offline":
+        return OfflineProvider()
+    if m == "local":
+        return LocalProvider()
+    if m == "replay":
+        fixture = os.environ.get("AMI_REPLAY_FIXTURE", "replay.jsonl")
+        return RecordReplayProvider(fixture, mode="replay")
+    return OpenRouterProvider()

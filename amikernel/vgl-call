@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# /gen/bin/vgl-call: thin deterministic dispatcher for verified skills
+# Enforces AMI_CALL_DEPTH <= 8, cycle detection via AMI_CALL_STACK, and trace logging.
+
+if [[ $# -lt 1 ]]; then
+    echo "Usage: vgl-call <skill_slug> [args...]" >&2
+    exit 2
+fi
+
+SKILL_SLUG="$1"
+shift
+
+DEPTH="${AMI_CALL_DEPTH:-0}"
+if ! [[ "$DEPTH" =~ ^[0-9]+$ ]]; then
+    DEPTH=0
+fi
+
+NEXT_DEPTH=$((DEPTH + 1))
+if [[ "$NEXT_DEPTH" -gt 8 ]]; then
+    echo "vgl-call: AMI_CALL_DEPTH limit (8) exceeded for '$SKILL_SLUG'" >&2
+    exit 3
+fi
+
+STACK="${AMI_CALL_STACK:-}"
+case ":$STACK:" in
+    *":$SKILL_SLUG:"*)
+        echo "vgl-call: cycle detected for '$SKILL_SLUG' in stack '$STACK'" >&2
+        exit 4
+        ;;
+esac
+
+NEW_STACK="${STACK:+$STACK:}$SKILL_SLUG"
+SKILL_BIN="/gen/bin/$SKILL_SLUG"
+
+if [[ ! -x "$SKILL_BIN" ]]; then
+    echo "vgl-call: skill '$SKILL_SLUG' not found or not executable at $SKILL_BIN" >&2
+    exit 5
+fi
+
+if [[ -n "${AMI_CALL_TRACE_FILE:-}" ]]; then
+    printf '{"skill":"%s","depth":%d}\n' "$SKILL_SLUG" "$NEXT_DEPTH" >> "$AMI_CALL_TRACE_FILE"
+fi
+
+exec env AMI_CALL_DEPTH="$NEXT_DEPTH" AMI_CALL_STACK="$NEW_STACK" "$SKILL_BIN" "$@"

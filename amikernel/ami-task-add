@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Add a pending task (and optional opaque verifier) to AMI-OS."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import psycopg
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Add a task to vgl.nodes")
+    ap.add_argument("--slug", required=True)
+    ap.add_argument("--title", required=True)
+    ap.add_argument("--priority", type=int, default=50)
+    ap.add_argument("--contract", default="{}")
+    ap.add_argument("--input", default="{}")
+    ap.add_argument("--verify-code", default="")
+    args = ap.parse_args()
+
+    dsn = os.environ.get("AMI_DB_DSN", "postgresql://postgres@127.0.0.1:5432/amios")
+    payload = {
+        "priority": args.priority,
+        "contract": json.loads(args.contract),
+        "input": json.loads(args.input),
+    }
+
+    with psycopg.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO vgl.nodes (kind, slug, title, status, payload)
+                VALUES ('task', %s, %s, 'pending', %s::jsonb)
+                ON CONFLICT (slug) DO UPDATE SET title = EXCLUDED.title, payload = EXCLUDED.payload
+                RETURNING id
+                """,
+                (args.slug, args.title, json.dumps(payload)),
+            )
+            task_id = cur.fetchone()[0]
+            if args.verify_code:
+                cur.execute(
+                    """
+                    INSERT INTO vgl.nodes (kind, slug, title, status)
+                    VALUES ('verifier', %s, %s, 'active')
+                    ON CONFLICT (slug) DO UPDATE SET title = EXCLUDED.title
+                    RETURNING id
+                    """,
+                    (f"ver.{args.slug}", f"Opaque verifier for {args.slug}"),
+                )
+                ver_id = cur.fetchone()[0]
+                cur.execute(
+                    """
+                    INSERT INTO vgl.verifier_secrets (verifier_id, verify_code)
+                    VALUES (%s, %s)
+                    ON CONFLICT (verifier_id) DO UPDATE SET verify_code = EXCLUDED.verify_code
+                    """,
+                    (ver_id, args.verify_code),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO vgl.edges (src_id, dst_id, rel)
+                    VALUES (%s, %s, 'VERIFIED_BY')
+                    ON CONFLICT (src_id, dst_id, rel) DO NOTHING
+                    """,
+                    (task_id, ver_id),
+                )
+        conn.commit()
+    print(f"Added task {args.slug} ({task_id})")
+
+
+if __name__ == "__main__":
+    main()
