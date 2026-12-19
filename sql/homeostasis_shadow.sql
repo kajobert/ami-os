@@ -31,11 +31,26 @@ RETURNS JSONB
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    v_total_recent INT := 0;
-    v_failed_recent INT := 0;
-    v_verified_checks INT := 0;
-    v_usd_ratio REAL := 0.0;
-    v_wh_ratio REAL := 0.0;
+    v_a_prev REAL := 0.0;
+    v_f_prev REAL := 0.0;
+    v_c_prev REAL := 0.0;
+    v_prev_ts TIMESTAMPTZ;
+    v_dt_h REAL := 1.0 / 60.0;
+    v_e REAL := 0.0;
+    v_q REAL := 0.0;
+    v_h REAL := LEAST(1.0, GREATEST(0.0, p_host_pressure));
+    v_p REAL := 0.0;
+    v_daily_usd NUMERIC := 1.0;
+    v_used_usd NUMERIC := 0.0;
+    v_d REAL := 1.0;
+    v_v REAL := 0.0;
+    v_ok INT := 0;
+    v_bad INT := 0;
+    v_age_h REAL := 0.0;
+    v_g REAL := 0.0;
+    v_u REAL := 0.0;
+    v_idle_h REAL := 0.0;
+    v_last_synth TIMESTAMPTZ;
     v_a_stress REAL;
     v_satya_trust REAL;
     v_fatigue REAL;
@@ -44,83 +59,93 @@ DECLARE
     v_beta CONSTANT REAL := 2.0;
     v_details JSONB;
 BEGIN
-    -- Recent tick outcomes (last 20 ticks)
-    SELECT
-        count(*),
-        count(*) FILTER (WHERE outcome IN ('FAILED', 'ERROR', 'BLOCKED'))
-    INTO v_total_recent, v_failed_recent
-    FROM (
-        SELECT outcome FROM vgl.tick_journal ORDER BY tick_seq DESC LIMIT 20
-    ) sub;
+    SELECT a_stress, fatigue, growth_credit, created_at
+    INTO v_a_prev, v_f_prev, v_c_prev, v_prev_ts
+    FROM vgl.homeostasis_log ORDER BY id DESC LIMIT 1;
 
-    -- Independent verified checks count
-    SELECT count(*) INTO v_verified_checks
-    FROM vgl.nodes
-    WHERE kind = 'fact' AND status = 'verified';
+    IF v_prev_ts IS NOT NULL THEN
+        v_dt_h := GREATEST(1.0 / 3600.0, EXTRACT(EPOCH FROM (now() - v_prev_ts)) / 3600.0);
+    END IF;
+    v_a_prev := COALESCE(v_a_prev, 0.0);
+    v_f_prev := COALESCE(v_f_prev, 0.0);
+    v_c_prev := COALESCE(v_c_prev, 0.0);
 
-    -- Budget utilization ratios today
-    SELECT COALESCE(sum(COALESCE(actual, reserved)) / NULLIF((SELECT daily_limit FROM vgl.budget_limits WHERE resource = 'usd'), 0), 0.0)
-    INTO v_usd_ratio
+    SELECT COALESCE(count(*) FILTER (WHERE outcome IN ('FAILED', 'ERROR'))::REAL / NULLIF(count(*), 0), 0.0)
+    INTO v_e FROM vgl.tick_journal
+    WHERE created_at >= now() - interval '1 hour' AND mode <> 'sleep';
+
+    SELECT COALESCE(count(*) FILTER (WHERE status = 'blocked')::REAL / NULLIF(count(*), 0), 0.0)
+    INTO v_q FROM vgl.nodes WHERE kind = 'task';
+
+    SELECT daily_limit INTO v_daily_usd FROM vgl.budget_limits WHERE resource = 'usd';
+    SELECT COALESCE(sum(COALESCE(actual, reserved)), 0.0) INTO v_used_usd
     FROM vgl.budget_ledger
-    WHERE day_utc = (now() AT TIME ZONE 'UTC')::DATE
-      AND resource = 'usd'
-      AND status IN ('RESERVED', 'SETTLED', 'UNKNOWN');
+    WHERE day_utc = (now() AT TIME ZONE 'UTC')::DATE AND resource = 'usd' AND status IN ('RESERVED', 'SETTLED', 'UNKNOWN');
+    v_p := 1.0 - LEAST(1.0, GREATEST(0.0, (COALESCE(v_daily_usd, 1.0) - v_used_usd)::REAL / NULLIF(0.2 * COALESCE(v_daily_usd, 1.0)::REAL, 0.0)));
 
-    SELECT COALESCE(sum(COALESCE(actual, reserved)) / NULLIF((SELECT daily_limit FROM vgl.budget_limits WHERE resource = 'wh'), 0), 0.0)
-    INTO v_wh_ratio
-    FROM vgl.budget_ledger
-    WHERE day_utc = (now() AT TIME ZONE 'UTC')::DATE
-      AND resource = 'wh'
-      AND status IN ('RESERVED', 'SETTLED', 'UNKNOWN');
-
-    -- Section 4.1 formulas
     v_a_stress := LEAST(1.0, GREATEST(0.0,
-        0.5 * COALESCE(v_failed_recent::REAL / NULLIF(v_total_recent, 0), 0.0)
-        + 0.5 * LEAST(1.0, GREATEST(0.0, p_host_pressure))
+        v_a_prev + (1.0 - exp(-v_dt_h / 0.25)) * ((1.0 - (1.0 - v_e) * (1.0 - v_q) * (1.0 - v_h) * (1.0 - v_p)) - v_a_prev)
     ));
 
-    -- satya_trust: v=0 when 0 independent verified checks
-    IF v_verified_checks = 0 THEN
-        v_satya_trust := 0.0;
-    ELSE
-        v_satya_trust := LEAST(1.0, GREATEST(0.0,
-            1.0 - (v_failed_recent::REAL / GREATEST(v_total_recent, 1))
-        ));
+    SELECT COALESCE(count(*) FILTER (WHERE dst.status = 'verified')::REAL / NULLIF(count(*), 0), 1.0)
+    INTO v_d FROM vgl.edges e JOIN vgl.nodes dst ON dst.id = e.dst_id
+    WHERE e.rel IN ('CALLS_SKILL', 'DEPENDS_ON');
+
+    SELECT count(*) FILTER (WHERE outcome = 'VERIFIED'), count(*) FILTER (WHERE outcome = 'FAILED'),
+           COALESCE(EXTRACT(EPOCH FROM (now() - max(created_at) FILTER (WHERE outcome = 'VERIFIED'))) / 3600.0, 0.0)
+    INTO v_ok, v_bad, v_age_h FROM vgl.tick_journal WHERE mode = 'task';
+
+    SELECT CASE WHEN count(*) = 0 OR v_ok = 0 THEN 0.0
+                ELSE count(*) FILTER (WHERE EXISTS (
+                    SELECT 1 FROM vgl.edges e JOIN vgl.nodes ver ON ver.id = e.dst_id
+                    WHERE e.src_id = s.id AND e.rel = 'VERIFIED_BY' AND ver.kind = 'verifier'
+                ))::REAL / count(*) END
+    INTO v_v FROM vgl.nodes s WHERE s.kind = 'skill' AND s.status <> 'archived';
+
+    v_satya_trust := LEAST(1.0, GREATEST(0.0,
+        v_d * v_v * ((v_ok + 1.0) / (v_ok + v_bad + 2.0)) * exp(-v_age_h / 168.0)
+    ));
+
+    SELECT COALESCE(count(*) FILTER (WHERE usd_spent > 0)::REAL / NULLIF(count(*), 0), 0.0)
+    INTO v_g FROM vgl.tick_journal WHERE created_at >= now() - interval '6 hours';
+
+    SELECT COALESCE(count(*) FILTER (WHERE COALESCE((payload->>'reuse_count')::int, 0) = 0)::REAL / NULLIF(count(*), 0), 0.0)
+    INTO v_u FROM vgl.nodes
+    WHERE kind = 'skill' AND status = 'verified' AND created_at < now() - interval '6 hours';
+
+    v_fatigue := LEAST(1.0, GREATEST(0.0,
+        v_f_prev + (1.0 - exp(-v_dt_h / 6.0)) * ((v_g + v_u - v_g * v_u) - v_f_prev)
+    ));
+
+    SELECT COALESCE(max(created_at) FILTER (WHERE usd_spent > 0), min(created_at))
+    INTO v_last_synth FROM vgl.tick_journal;
+    IF v_last_synth IS NOT NULL THEN
+        v_idle_h := GREATEST(0.0, EXTRACT(EPOCH FROM (now() - v_last_synth)) / 3600.0);
     END IF;
 
-    v_fatigue := LEAST(1.0, GREATEST(0.0, GREATEST(v_usd_ratio, v_wh_ratio)));
     v_kaizen_drive := LEAST(1.0, GREATEST(0.0,
-        (1.0 - v_fatigue) * power(GREATEST(0.0, 1.0 - v_a_stress), v_beta)
+        (1.0 - v_a_stress) * (0.05 + 0.95 * v_satya_trust) * (1.0 - exp(-v_idle_h / 2.0)) * exp(-v_beta * v_fatigue)
     ));
-    v_growth_credit := LEAST(1.0, GREATEST(0.0, v_satya_trust * v_kaizen_drive));
+    v_growth_credit := LEAST(1.0, GREATEST(0.0, v_c_prev + v_kaizen_drive * v_dt_h / 2.0));
 
     v_details := jsonb_build_object(
-        'total_recent_ticks', v_total_recent,
-        'failed_recent_ticks', v_failed_recent,
-        'verified_checks', v_verified_checks,
-        'usd_ratio', v_usd_ratio,
-        'wh_ratio', v_wh_ratio,
-        'beta', v_beta
+        'dt_h', v_dt_h, 'e', v_e, 'q', v_q, 'h', v_h, 'p', v_p,
+        'd', v_d, 'v', v_v, 'ok', v_ok, 'bad', v_bad, 'age_h', v_age_h,
+        'g', v_g, 'u', v_u, 'idle_h', v_idle_h, 'beta', v_beta
     );
 
     INSERT INTO vgl.homeostasis_log (
         tick_seq, a_stress, satya_trust, fatigue, kaizen_drive,
         growth_credit, host_pressure, shadow_only, details
-    )
-    VALUES (
+    ) VALUES (
         p_tick_seq, v_a_stress, v_satya_trust, v_fatigue, v_kaizen_drive,
         v_growth_credit, p_host_pressure, TRUE, v_details
     );
 
     RETURN jsonb_build_object(
-        'tick_seq', p_tick_seq,
-        'a_stress', v_a_stress,
-        'satya_trust', v_satya_trust,
-        'fatigue', v_fatigue,
-        'kaizen_drive', v_kaizen_drive,
-        'growth_credit', v_growth_credit,
-        'host_pressure', p_host_pressure,
-        'shadow_only', TRUE
+        'tick_seq', p_tick_seq, 'a_stress', v_a_stress, 'satya_trust', v_satya_trust,
+        'fatigue', v_fatigue, 'kaizen_drive', v_kaizen_drive, 'growth_credit', v_growth_credit,
+        'host_pressure', p_host_pressure, 'shadow_only', TRUE
     );
 END;
 $$;

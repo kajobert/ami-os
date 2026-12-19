@@ -107,6 +107,30 @@ class TestDbDecayRewindBudget(unittest.TestCase):
             reserve_budget(self.conn, "req-usd-2", "usd", 0.01)
         self.conn.rollback()
 
+    def test_homeostasis_shadow_satya_zero_without_proof(self) -> None:
+        import json
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT vgl.compute_homeostasis_shadow(NULL, 0.0)")
+            r0 = cur.fetchone()[0]
+            if isinstance(r0, str):
+                r0 = json.loads(r0)
+            self.assertEqual(r0["satya_trust"], 0.0)
+
+            cur.execute("INSERT INTO vgl.nodes (kind, slug, title, status) VALUES ('verifier', 'ver.ask', 'V', 'active') RETURNING id")
+            vid = cur.fetchone()[0]
+            cur.execute("INSERT INTO vgl.verifier_secrets (verifier_id, verify_code) VALUES (%s, 'true')", (vid,))
+            cur.execute("INSERT INTO vgl.nodes (kind, slug, title, status, code, exec_lang) VALUES ('skill', 'sk.ask', 'S', 'verified', '#!/bin/bash\ntrue', 'bash') RETURNING id")
+            sid = cur.fetchone()[0]
+            cur.execute("INSERT INTO vgl.edges (src_id, dst_id, rel) VALUES (%s, %s, 'VERIFIED_BY')", (sid, vid))
+            cur.execute("INSERT INTO vgl.tick_journal (mode, outcome, summary) VALUES ('task', 'VERIFIED', 'OK') RETURNING tick_seq")
+            tseq = cur.fetchone()[0]
+            cur.execute("SELECT vgl.compute_homeostasis_shadow(%s, 0.0)", (tseq,))
+            r1 = cur.fetchone()[0]
+            if isinstance(r1, str):
+                r1 = json.loads(r1)
+            self.assertGreater(r1["satya_trust"], 0.5)
+        self.conn.commit()
+
 
 if __name__ == "__main__":
     unittest.main()
