@@ -255,6 +255,28 @@ class TestDbDecayRewindBudget(unittest.TestCase):
                 self.assertIsNotNone(picked)
                 self.assertEqual(picked["slug"], "school.c1.host_health_snapshot")
             self.conn.commit()
+
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO vgl.nodes (kind, slug, title, status, code, exec_lang, payload)
+                    VALUES ('skill', 'sk.unit.echo', 'Echo', 'verified', '#!/usr/bin/env bash
+cp "$1" "$2"
+', 'bash', '{"contract":{"name":"unit.echo@v1"},"reuse_count":0}'::jsonb)
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO vgl.nodes (kind, slug, title, status, payload)
+                    VALUES ('task', 'task.unit.echo', 'Echo Task', 'pending', '{"priority":999,"contract":{"name":"unit.echo@v1"},"input":{"ok":true}}'::jsonb)
+                    """
+                )
+            self.conn.commit()
+            from amikernel.runner import run_tick
+            from tests.helpers import get_test_dsn
+            res = run_tick(dsn=get_test_dsn(), state_dir=tmp_dir, provider_mode="offline")
+            self.assertEqual(res["outcome"], "VERIFIED")
+            self.assertTrue(res["fastpath"])
         finally:
             cleanup_temp_state_dir(tmp_dir)
 
