@@ -68,7 +68,7 @@ def _fetch_next_task(conn: psycopg.Connection) -> dict[str, Any] | None:
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT n.id, n.slug, n.title, n.payload
+            SELECT n.id, n.slug, n.title, n.exec_lang, n.payload
             FROM vgl.nodes n
             WHERE n.kind = 'task'
               AND n.status IN ('pending', 'failed')
@@ -95,7 +95,8 @@ def _fetch_next_task(conn: psycopg.Connection) -> dict[str, Any] | None:
         "id": str(row[0]),
         "slug": row[1],
         "title": row[2],
-        "payload": row[3] or {},
+        "exec_lang": row[3],
+        "payload": row[4] or {},
     }
 
 
@@ -415,6 +416,8 @@ def run_tick(
 
             used_skill_id: str | None = None
             cand_code: str | None = None
+            resolved_lang = "bash"
+            preflight_err: str | None = None
             usd_spent = 0.0
             wh_spent = 0.0
 
@@ -445,6 +448,30 @@ def run_tick(
                     conn.commit()
                     return {"tick_seq": tick_seq, "outcome": "BLOCKED", "reason": "budget_halted"}
 
+                req_lang = (task.get("exec_lang") or task_payload.get("exec_lang") or "bash").strip().lower()
+                if req_lang not in ("bash", "python3"):
+                    req_lang = "bash"
+                fail_count = int(task_payload.get("fail_count") or 0)
+                last_err = str(task_payload.get("last_candidate_error") or "").strip()
+                retry_hint = (
+                    f"Previous attempt ({fail_count}/3) failed with candidate error:\n{last_err[:600]}\n"
+                    "Fix the root cause and avoid repeating this failure.\n"
+                ) if (fail_count > 0 and last_err) else ""
+                if req_lang == "python3":
+                    io_hint = (
+                        "Input file: sys.argv[1] (/stage/candidate/in.json)\n"
+                        "Write valid JSON output to: sys.argv[2] (/stage/candidate/out.json)\n"
+                        "Return ONLY a python3 script starting with #!/usr/bin/env python3."
+                    )
+                    system_msg = "You are AMI-OS Hands. Output only executable python3 code starting with #!/usr/bin/env python3 (no markdown fences)."
+                else:
+                    io_hint = (
+                        "Input file: $1 (/stage/candidate/in.json)\n"
+                        "Write valid JSON output to: $2 (/stage/candidate/out.json)\n"
+                        "Return ONLY an executable script starting with #!/usr/bin/env bash (or #!/usr/bin/env python3 if no shell composition is needed)."
+                    )
+                    system_msg = "You are AMI-OS Hands. Output only executable script code starting with #! (no markdown fences)."
+
                 try:
                     provider = build_provider(provider_mode)
                     spec_txt = task_payload.get("spec", "")
@@ -452,51 +479,60 @@ def run_tick(
                         f"Task: {task['title']}\n"
                         f"Spec: {spec_txt}\n"
                         f"Contract: {json.dumps(contract or {})}\n"
-                        f"Input file: $1 (/stage/candidate/in.json)\n"
-                        f"Write valid JSON output to: $2 (/stage/candidate/out.json)\n"
-                        "Return ONLY a bash script starting with #!/usr/bin/env bash."
+                        f"{retry_hint}"
+                        f"{io_hint}"
                     )
-                    inf = provider.complete(prompt, system="You are AMI-OS Hands. Output only bash code.")
-                    usd_spent = inf.cost_usd
-                    wh_spent = inf.energy_wh or 0.0
-                    settle_budget(conn, req_id, usd_spent, inf.tokens_in, inf.tokens_out, "SETTLED")
-                    cand_code = inf.text.strip()
-                    if cand_code.startswith("```"):
-                        lines = cand_code.splitlines()
-                        lines = lines[1:-1] if len(lines) >= 2 and lines[-1].strip() == "```" else lines[1:]
-                        cand_code = "\n".join(lines).strip()
-                    preflight_candidate_code(cand_code, "bash")
-                except (OfflineViolationError, PreflightError, Exception) as exc:
+                    inf = provider.complete(prompt, system=system_msg)
+                except (OfflineViolationError, Exception) as exc:
                     settle_budget(conn, req_id, 0.0, 0, 0, "CANCELLED")
                     with conn.cursor() as cur:
                         cur.execute(
                             "INSERT INTO vgl.tick_journal (mode, task_id, outcome, summary) VALUES ('task', %s::uuid, 'FAILED', %s) RETURNING tick_seq",
-                            (task_id, f"Synthesis/preflight failed: {exc}"),
+                            (task_id, f"Synthesis failed: {exc}"),
                         )
                         tick_seq = cur.fetchone()[0]
                         cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real)", (tick_seq, host_p))
                     conn.commit()
                     return {"tick_seq": tick_seq, "outcome": "FAILED", "error": str(exc)}
 
-                cand_script = cand_dir / "candidate.sh"
-                cand_script.write_text(cand_code, encoding="utf-8", newline="\n")
-                os.chmod(cand_script, 0o555)
-                res = _run_in_bwrap(
-                    gen_dir,
-                    stage_root,
-                    data_dir,
-                    ["/stage/candidate/candidate.sh", "/stage/candidate/in.json", "/stage/candidate/out.json"],
-                    zone="candidate",
-                    env_extra={"AMI_CALL_TRACE_FILE": "/stage/candidate/call_trace.jsonl"},
-                )
+                usd_spent = inf.cost_usd
+                wh_spent = inf.energy_wh or 0.0
+                settle_budget(conn, req_id, usd_spent, inf.tokens_in, inf.tokens_out, "SETTLED")
+                cand_code = inf.text.strip()
+                if cand_code.startswith("```"):
+                    lines = cand_code.splitlines()
+                    lines = lines[1:-1] if len(lines) >= 2 and lines[-1].strip() == "```" else lines[1:]
+                    cand_code = "\n".join(lines).strip()
+                try:
+                    resolved_lang = preflight_candidate_code(cand_code, req_lang)
+                except PreflightError as exc:
+                    preflight_err = f"PreflightError: {exc}"
+
+                if preflight_err is None:
+                    cand_name = "candidate.py" if resolved_lang == "python3" else "candidate.sh"
+                    cand_script = cand_dir / cand_name
+                    cand_script.write_text(cand_code, encoding="utf-8", newline="\n")
+                    os.chmod(cand_script, 0o555)
+                    res = _run_in_bwrap(
+                        gen_dir,
+                        stage_root,
+                        data_dir,
+                        [f"/stage/candidate/{cand_name}", "/stage/candidate/in.json", "/stage/candidate/out.json"],
+                        zone="candidate",
+                        env_extra={"AMI_CALL_TRACE_FILE": "/stage/candidate/call_trace.jsonl"},
+                    )
 
             # 6. Opaque Verifier + Contract Output Validation
             out_file = cand_dir / "out.json"
             verified = False
             verify_err = ""
+            cand_err = ""
             verifier_id: str | None = None
             out_data: Any = None
-            if res.returncode == 0 and out_file.exists():
+            if preflight_err is not None:
+                cand_err = preflight_err
+                verify_err = preflight_err
+            elif res.returncode == 0 and out_file.exists():
                 try:
                     out_data = json.loads(out_file.read_text(encoding="utf-8"))
                     validate_contract_io(contract, task_output=out_data)
@@ -515,13 +551,21 @@ def run_tick(
                         )
                         verified = vres.returncode == 0
                         if not verified:
-                            verify_err = vres.stderr.strip()
+                            verify_err = vres.stderr.strip() or f"Verifier exited {vres.returncode}"
+                            cand_err = (
+                                "Candidate ran and matched output schema, but failed task specification checks "
+                                "(re-check edge cases, sorting, filtering, and vgl-call requirements in Spec)."
+                            )
                     else:
                         verified = True
                 except (json.JSONDecodeError, ContractValidationError) as exc:
-                    verify_err = str(exc)
+                    cand_err = f"Output/contract error: {exc}"
+                    verify_err = cand_err
             else:
-                verify_err = res.stderr.strip() or f"Candidate exited {res.returncode}"
+                cand_err = res.stderr.strip() or (
+                    f"Candidate exited {res.returncode}" if res.returncode != 0 else "Candidate did not create out.json"
+                )
+                verify_err = cand_err
 
             outcome = "VERIFIED" if verified else "FAILED"
             duration_ms = int((time.monotonic() - t0) * 1000)
@@ -533,7 +577,7 @@ def run_tick(
 
                 if verified:
                     cur.execute(
-                        "UPDATE vgl.nodes SET status = 'verified', last_used_at = now(), updated_at = now() WHERE id = %s::uuid",
+                        "UPDATE vgl.nodes SET status = 'verified', payload = payload - 'last_candidate_error', last_used_at = now(), updated_at = now() WHERE id = %s::uuid",
                         (task_id,),
                     )
                     if match_status != "MATCH" and cand_code:
@@ -550,10 +594,10 @@ def run_tick(
                         cur.execute(
                             """
                             INSERT INTO vgl.nodes (kind, slug, title, status, code, exec_lang, payload)
-                            VALUES ('skill', %s, %s, 'verified', %s, 'bash', %s::jsonb)
+                            VALUES ('skill', %s, %s, 'verified', %s, %s, %s::jsonb)
                             RETURNING id
                             """,
-                            (skill_slug, f"Skill for {task['slug']}", cand_code, json.dumps(sk_payload)),
+                            (skill_slug, f"Skill for {task['slug']}", cand_code, resolved_lang, json.dumps(sk_payload)),
                         )
                         used_skill_id = str(cur.fetchone()[0])
                         if verifier_id:
@@ -620,11 +664,11 @@ def run_tick(
                         """
                         UPDATE vgl.nodes
                         SET status = %s,
-                            payload = jsonb_set(payload, '{fail_count}', to_jsonb(%s)),
+                            payload = payload || jsonb_build_object('fail_count', %s::int, 'last_candidate_error', %s::text),
                             updated_at = now()
                         WHERE id = %s::uuid
                         """,
-                        (new_status, new_fails, task_id),
+                        (new_status, new_fails, cand_err[:600], task_id),
                     )
 
                 cur.execute(

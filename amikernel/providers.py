@@ -72,7 +72,7 @@ class OpenRouterProvider(InferenceProvider):
                     self.api_key = key_file.read_text(encoding="utf-8").strip()
             except OSError:
                 pass
-        self.model = model or os.environ.get("AMI_OPENROUTER_MODEL", "openai/gpt-4o-mini")
+        self.model = model or os.environ.get("AMI_OPENROUTER_MODEL", "openai/gpt-5.4-mini")
         self.base_url = base_url
         self.timeout_s = timeout_s
 

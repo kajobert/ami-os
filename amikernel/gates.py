@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -175,17 +176,32 @@ def compute_host_pressure(state_dir: Path | None = None, temp_c: float | None = 
     return round(min(1.0, max(0.0, p_therm, p_disk, p_ram)), 4)
 
 
-def preflight_candidate_code(code: str, exec_lang: str = "bash") -> None:
-    """Validate candidate code before execution (length, non-empty, shebang, bash -n)."""
+def preflight_candidate_code(code: str, exec_lang: str = "bash") -> str:
+    """Validate candidate code before execution (length, shebang, bash -n / py_compile)."""
     if not code or not code.strip():
         raise PreflightError("Candidate code is empty")
     if len(code) > 4000:
         raise PreflightError(f"Candidate code exceeds 4000 chars ({len(code)})")
-    first_line = code.lstrip().splitlines()[0]
+    first_line = code.lstrip().splitlines()[0].strip()
     if not first_line.startswith("#!"):
         raise PreflightError("Candidate code must start with a shebang (#!)")
 
-    if exec_lang == "bash":
+    if exec_lang not in ("bash", "python3"):
+        raise PreflightError(f"Unsupported exec_lang: {exec_lang}")
+
+    if exec_lang == "python3":
+        if "python3" not in first_line:
+            raise PreflightError("python3 candidate must use a python3 shebang")
+        lang = "python3"
+    else:
+        if "python3" in first_line:
+            lang = "python3"
+        elif "bash" in first_line or "/sh" in first_line:
+            lang = "bash"
+        else:
+            raise PreflightError(f"Unsupported shebang: {first_line}")
+
+    if lang == "bash":
         with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8") as tf:
             tf.write(code)
             tf_path = tf.name
@@ -200,3 +216,24 @@ def preflight_candidate_code(code: str, exec_lang: str = "bash") -> None:
                 raise PreflightError(f"bash -n failed: {res.stderr.strip()}")
         finally:
             Path(tf_path).unlink(missing_ok=True)
+    else:
+        cmd_py = shutil.which("python3") or sys.executable
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+            tf.write(code)
+            tf_path = tf.name
+        try:
+            res = subprocess.run(
+                [cmd_py, "-m", "py_compile", tf_path],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode != 0:
+                raise PreflightError(f"py_compile failed: {(res.stderr or res.stdout).strip()}")
+        finally:
+            Path(tf_path).unlink(missing_ok=True)
+            pycache = Path(tf_path).parent / "__pycache__"
+            if pycache.exists():
+                shutil.rmtree(pycache, ignore_errors=True)
+
+    return lang
