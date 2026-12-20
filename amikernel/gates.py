@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -139,6 +140,39 @@ def check_thermal_gate(
             )
 
     return new_throttled, temp_c
+
+
+def compute_host_pressure(state_dir: Path | None = None, temp_c: float | None = None) -> float:
+    """Return normalized max(thermal, disk, RAM) pressure in [0.0, 1.0]."""
+    p_therm = 0.0 if temp_c is None else max(0.0, min(1.0, (temp_c - 65.0) / 20.0))
+
+    p_disk = 0.0
+    if state_dir is not None and state_dir.exists():
+        try:
+            du = shutil.disk_usage(state_dir)
+            used_ratio = du.used / du.total if du.total else 0.0
+            p_disk = max(0.0, min(1.0, (used_ratio - 0.80) / 0.15))
+        except OSError:
+            pass
+
+    p_ram = 0.0
+    meminfo = Path("/proc/meminfo")
+    if meminfo.exists():
+        try:
+            vals: dict[str, int] = {}
+            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split(":", 1)
+                if len(parts) == 2 and parts[0] in ("MemTotal", "MemAvailable"):
+                    vals[parts[0]] = int(parts[1].strip().split()[0])
+            total = vals.get("MemTotal", 0)
+            avail = vals.get("MemAvailable", total)
+            if total > 0:
+                ram_ratio = 1.0 - (avail / total)
+                p_ram = max(0.0, min(1.0, (ram_ratio - 0.80) / 0.15))
+        except (OSError, ValueError, IndexError):
+            pass
+
+    return round(min(1.0, max(0.0, p_therm, p_disk, p_ram)), 4)
 
 
 def preflight_candidate_code(code: str, exec_lang: str = "bash") -> None:

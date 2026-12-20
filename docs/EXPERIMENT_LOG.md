@@ -20,3 +20,8 @@ All entries are indexed by No-SemVer Genesis coordinates: `(Genesis 2026-12-19, 
 - **Append-Only Rewind:** Verified `vgl.rewind_to_tick(12)` -> `rewind_tick_seq=27`, `compensated_mutations=28`, zero history deletion.
 - **Falsifiable Offline Drill:** Wiped `/var/lib/ami-os/gen/*` and `/var/lib/ami-os/stage/*`, disconnected all LLM providers (`AMI_PROVIDER_MODE=offline`), injected `12` post-freeze held-out `backup.find_latest_full@v1` tasks -> `<1s` DB-first rematerialization, **`12/12` `VERIFIED` (`fastpath: true`)**, **`0` inference calls**, **`$0.000000` delta cost**, `reuse_count = 12`.
 - **Telemetry:** `public_telemetry/run.json` + `events.jsonl` (`40` hash-chained events, `head_hash=32017eeb48df29f4044703b4179c5ea906ec6e4049bb9aecee3b7447f0fa2fb4`).
+
+## Day 2 Live Reliability Fix (2026-12-20, Legion Go)
+
+- **Incident:** After ~26h of `sleep` (`tick_seq=107`), `a_stress` decayed to subnormal `REAL` (`3e-45`), causing `NumericValueOutOfRange: value out of range: underflow` in `vgl.compute_homeostasis_shadow`. Failed ticks also leaked `stage/tick-*` directories.
+- **Fix:** Added `vgl.clamp_unit_real` (`1e-9` deadband) and `GREATEST(-50.0, ...)` exponent guards in `sql/homeostasis_shadow.sql` and `sql/functions.sql`, `try/finally` stage cleanup + real `compute_host_pressure` + 6h selection-pressure GC + `eligible_after`/`DEPENDS_ON` gating in `amikernel/runner.py` & `amikernel/gates.py`, and regression tests in `tests/test_06_db_decay_rewind_budget.py`.

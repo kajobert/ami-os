@@ -23,6 +23,18 @@ FROM vgl.homeostasis_log
 ORDER BY id DESC
 LIMIT 1;
 
+CREATE OR REPLACE FUNCTION vgl.clamp_unit_real(p_val DOUBLE PRECISION)
+RETURNS REAL
+LANGUAGE sql
+IMMUTABLE
+AS $$
+    SELECT CASE
+        WHEN p_val IS NULL OR p_val <> p_val OR p_val < 1e-9 THEN 0.0::REAL
+        WHEN p_val >= 1.0 THEN 1.0::REAL
+        ELSE p_val::REAL
+    END;
+$$;
+
 CREATE OR REPLACE FUNCTION vgl.compute_homeostasis_shadow(
     p_tick_seq BIGINT DEFAULT NULL,
     p_host_pressure REAL DEFAULT 0.0
@@ -38,7 +50,7 @@ DECLARE
     v_dt_h REAL := 1.0 / 60.0;
     v_e REAL := 0.0;
     v_q REAL := 0.0;
-    v_h REAL := LEAST(1.0, GREATEST(0.0, p_host_pressure));
+    v_h REAL := vgl.clamp_unit_real(p_host_pressure::DOUBLE PRECISION);
     v_p REAL := 0.0;
     v_daily_usd NUMERIC := 1.0;
     v_used_usd NUMERIC := 0.0;
@@ -81,11 +93,13 @@ BEGIN
     SELECT COALESCE(sum(COALESCE(actual, reserved)), 0.0) INTO v_used_usd
     FROM vgl.budget_ledger
     WHERE day_utc = (now() AT TIME ZONE 'UTC')::DATE AND resource = 'usd' AND status IN ('RESERVED', 'SETTLED', 'UNKNOWN');
-    v_p := 1.0 - LEAST(1.0, GREATEST(0.0, (COALESCE(v_daily_usd, 1.0) - v_used_usd)::REAL / NULLIF(0.2 * COALESCE(v_daily_usd, 1.0)::REAL, 0.0)));
+    v_p := vgl.clamp_unit_real(
+        1.0 - LEAST(1.0, GREATEST(0.0, (COALESCE(v_daily_usd, 1.0) - v_used_usd)::DOUBLE PRECISION / NULLIF(0.2 * COALESCE(v_daily_usd, 1.0)::DOUBLE PRECISION, 0.0)))
+    );
 
-    v_a_stress := LEAST(1.0, GREATEST(0.0,
-        v_a_prev + (1.0 - exp(-v_dt_h / 0.25)) * ((1.0 - (1.0 - v_e) * (1.0 - v_q) * (1.0 - v_h) * (1.0 - v_p)) - v_a_prev)
-    ));
+    v_a_stress := vgl.clamp_unit_real(
+        v_a_prev::DOUBLE PRECISION + (1.0 - exp(GREATEST(-50.0, -v_dt_h::DOUBLE PRECISION / 0.25))) * ((1.0 - (1.0 - v_e::DOUBLE PRECISION) * (1.0 - v_q::DOUBLE PRECISION) * (1.0 - v_h::DOUBLE PRECISION) * (1.0 - v_p::DOUBLE PRECISION)) - v_a_prev::DOUBLE PRECISION)
+    );
 
     SELECT COALESCE(count(*) FILTER (WHERE dst.status = 'verified')::REAL / NULLIF(count(*), 0), 1.0)
     INTO v_d FROM vgl.edges e JOIN vgl.nodes dst ON dst.id = e.dst_id
@@ -102,9 +116,9 @@ BEGIN
                 ))::REAL / count(*) END
     INTO v_v FROM vgl.nodes s WHERE s.kind = 'skill' AND s.status <> 'archived';
 
-    v_satya_trust := LEAST(1.0, GREATEST(0.0,
-        v_d * v_v * ((v_ok + 1.0) / (v_ok + v_bad + 2.0)) * exp(-v_age_h / 168.0)
-    ));
+    v_satya_trust := vgl.clamp_unit_real(
+        v_d::DOUBLE PRECISION * v_v::DOUBLE PRECISION * ((v_ok + 1.0)::DOUBLE PRECISION / (v_ok + v_bad + 2.0)::DOUBLE PRECISION) * exp(GREATEST(-50.0, -v_age_h::DOUBLE PRECISION / 168.0))
+    );
 
     SELECT COALESCE(count(*) FILTER (WHERE usd_spent > 0)::REAL / NULLIF(count(*), 0), 0.0)
     INTO v_g FROM vgl.tick_journal WHERE created_at >= now() - interval '6 hours';
@@ -113,9 +127,9 @@ BEGIN
     INTO v_u FROM vgl.nodes
     WHERE kind = 'skill' AND status = 'verified' AND created_at < now() - interval '6 hours';
 
-    v_fatigue := LEAST(1.0, GREATEST(0.0,
-        v_f_prev + (1.0 - exp(-v_dt_h / 6.0)) * ((v_g + v_u - v_g * v_u) - v_f_prev)
-    ));
+    v_fatigue := vgl.clamp_unit_real(
+        v_f_prev::DOUBLE PRECISION + (1.0 - exp(GREATEST(-50.0, -v_dt_h::DOUBLE PRECISION / 6.0))) * ((v_g::DOUBLE PRECISION + v_u::DOUBLE PRECISION - v_g::DOUBLE PRECISION * v_u::DOUBLE PRECISION) - v_f_prev::DOUBLE PRECISION)
+    );
 
     SELECT COALESCE(max(created_at) FILTER (WHERE usd_spent > 0), min(created_at))
     INTO v_last_synth FROM vgl.tick_journal;
@@ -123,10 +137,10 @@ BEGIN
         v_idle_h := GREATEST(0.0, EXTRACT(EPOCH FROM (now() - v_last_synth)) / 3600.0);
     END IF;
 
-    v_kaizen_drive := LEAST(1.0, GREATEST(0.0,
-        (1.0 - v_a_stress) * (0.05 + 0.95 * v_satya_trust) * (1.0 - exp(-v_idle_h / 2.0)) * exp(-v_beta * v_fatigue)
-    ));
-    v_growth_credit := LEAST(1.0, GREATEST(0.0, v_c_prev + v_kaizen_drive * v_dt_h / 2.0));
+    v_kaizen_drive := vgl.clamp_unit_real(
+        (1.0 - v_a_stress::DOUBLE PRECISION) * (0.05 + 0.95 * v_satya_trust::DOUBLE PRECISION) * (1.0 - exp(GREATEST(-50.0, -v_idle_h::DOUBLE PRECISION / 2.0))) * exp(GREATEST(-50.0, -v_beta::DOUBLE PRECISION * v_fatigue::DOUBLE PRECISION))
+    );
+    v_growth_credit := vgl.clamp_unit_real(v_c_prev::DOUBLE PRECISION + v_kaizen_drive::DOUBLE PRECISION * v_dt_h::DOUBLE PRECISION / 2.0);
 
     v_details := jsonb_build_object(
         'dt_h', v_dt_h, 'e', v_e, 'q', v_q, 'h', v_h, 'p', v_p,

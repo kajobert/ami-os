@@ -23,8 +23,8 @@ BEGIN
     WITH updated AS (
         UPDATE vgl.edges e
         SET weight = GREATEST(
-            0.001,
-            e.weight * exp(-v_lambda * EXTRACT(EPOCH FROM (v_now - GREATEST(e.last_used_at, v_last_gc))) / 3600.0)
+            0.001::REAL,
+            (e.weight::DOUBLE PRECISION * exp(GREATEST(-50.0, -v_lambda::DOUBLE PRECISION * EXTRACT(EPOCH FROM (v_now - GREATEST(e.last_used_at, v_last_gc)))::DOUBLE PRECISION / 3600.0)))::REAL
         )
         WHERE GREATEST(e.last_used_at, v_last_gc) < v_now
         RETURNING 1

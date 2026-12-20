@@ -131,6 +131,98 @@ class TestDbDecayRewindBudget(unittest.TestCase):
             self.assertGreater(r1["satya_trust"], 0.5)
         self.conn.commit()
 
+    def test_homeostasis_shadow_subnormal_and_long_sleep_no_underflow(self) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO vgl.homeostasis_log (
+                    tick_seq, a_stress, satya_trust, fatigue, kaizen_drive,
+                    growth_credit, host_pressure, shadow_only, created_at
+                ) VALUES (107, 3e-45, 3e-45, 3e-45, 3e-45, 0.0, 0.0, TRUE, now() - interval '1 hour')
+                """
+            )
+            cur.execute("SELECT vgl.compute_homeostasis_shadow(108, 0.0)")
+            r0 = cur.fetchone()[0]
+            if isinstance(r0, str):
+                r0 = json.loads(r0)
+            self.assertEqual(r0["a_stress"], 0.0)
+
+            cur.execute("UPDATE vgl.homeostasis_log SET created_at = now() - interval '600 hours'")
+            cur.execute(
+                "INSERT INTO vgl.tick_journal (mode, outcome, summary, created_at) VALUES ('task', 'VERIFIED', 'old', now() - interval '20000 hours')"
+            )
+            cur.execute(
+                "INSERT INTO vgl.nodes (kind, slug, title, status) VALUES ('skill', 'sk.old', 'Old', 'verified') RETURNING id"
+            )
+            s1 = cur.fetchone()[0]
+            cur.execute(
+                "INSERT INTO vgl.nodes (kind, slug, title, status) VALUES ('skill', 'sk.old2', 'Old2', 'verified') RETURNING id"
+            )
+            s2 = cur.fetchone()[0]
+            cur.execute(
+                "INSERT INTO vgl.edges (src_id, dst_id, rel, last_used_at) VALUES (%s, %s, 'CALLS_SKILL', now() - interval '20000 hours')",
+                (s1, s2),
+            )
+            cur.execute("UPDATE vgl.kernel_state SET last_gc_at = now() - interval '20000 hours' WHERE id = 1")
+
+            cur.execute("SELECT vgl.compute_homeostasis_shadow(109, 0.15)")
+            r1 = cur.fetchone()[0]
+            if isinstance(r1, str):
+                r1 = json.loads(r1)
+            self.assertGreaterEqual(r1["a_stress"], 0.0)
+            self.assertLessEqual(r1["a_stress"], 1.0)
+
+            cur.execute("SELECT vgl.apply_selection_pressure(1.0, 0.05)")
+            gc_res = cur.fetchone()[0]
+            if isinstance(gc_res, str):
+                gc_res = json.loads(gc_res)
+            self.assertGreaterEqual(gc_res["decayed_edges"], 1)
+        self.conn.commit()
+
+    def test_stage_cleanup_on_error_and_task_schedule_dag(self) -> None:
+        from amikernel.runner import _fetch_next_task, run_tick
+        from tests.helpers import cleanup_temp_state_dir, make_temp_state_dir
+
+        tmp_dir = make_temp_state_dir()
+        try:
+            with self.assertRaises(Exception):
+                run_tick(dsn="postgresql://invalid", state_dir=tmp_dir)
+            leaked = list((tmp_dir / "stage").glob("tick-*"))
+            self.assertEqual(leaked, [])
+        finally:
+            cleanup_temp_state_dir(tmp_dir)
+
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO vgl.nodes (kind, slug, title, status) VALUES ('task', 'dep.task', 'Dep', 'pending') RETURNING id"
+            )
+            dep_id = cur.fetchone()[0]
+            cur.execute(
+                """
+                INSERT INTO vgl.nodes (kind, slug, title, status, payload)
+                VALUES ('task', 'main.task', 'Main', 'pending', jsonb_build_object('priority', 99, 'eligible_after', (now() + interval '1 hour')::text))
+                RETURNING id
+                """
+            )
+            main_id = cur.fetchone()[0]
+            cur.execute(
+                "INSERT INTO vgl.edges (src_id, dst_id, rel) VALUES (%s, %s, 'DEPENDS_ON')",
+                (main_id, dep_id),
+            )
+            picked = _fetch_next_task(self.conn)
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked["slug"], "dep.task")
+
+            cur.execute("UPDATE vgl.nodes SET status = 'verified' WHERE id = %s", (dep_id,))
+            cur.execute(
+                "UPDATE vgl.nodes SET payload = jsonb_set(payload, '{eligible_after}', to_jsonb((now() - interval '1 minute')::text)) WHERE id = %s",
+                (main_id,),
+            )
+            picked2 = _fetch_next_task(self.conn)
+            self.assertIsNotNone(picked2)
+            self.assertEqual(picked2["slug"], "main.task")
+        self.conn.commit()
+
 
 if __name__ == "__main__":
     unittest.main()

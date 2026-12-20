@@ -19,6 +19,7 @@ from .gates import (
     BudgetExceededError,
     PreflightError,
     check_thermal_gate,
+    compute_host_pressure,
     preflight_candidate_code,
     reserve_budget,
     settle_budget,
@@ -67,12 +68,23 @@ def _fetch_next_task(conn: psycopg.Connection) -> dict[str, Any] | None:
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT id, slug, title, payload
-            FROM vgl.nodes
-            WHERE kind = 'task'
-              AND status IN ('pending', 'failed')
-              AND COALESCE((payload->>'fail_count')::int, 0) < 3
-            ORDER BY COALESCE((payload->>'priority')::int, 50) DESC, created_at ASC
+            SELECT n.id, n.slug, n.title, n.payload
+            FROM vgl.nodes n
+            WHERE n.kind = 'task'
+              AND n.status IN ('pending', 'failed')
+              AND COALESCE((n.payload->>'fail_count')::int, 0) < 3
+              AND (
+                  n.payload->>'eligible_after' IS NULL
+                  OR (n.payload->>'eligible_after')::timestamptz <= now()
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM vgl.edges e
+                  JOIN vgl.nodes dep ON dep.id = e.dst_id
+                  WHERE e.src_id = n.id
+                    AND e.rel = 'DEPENDS_ON'
+                    AND dep.status <> 'verified'
+              )
+            ORDER BY COALESCE((n.payload->>'priority')::int, 50) DESC, n.created_at ASC
             LIMIT 1
             """
         )
@@ -205,63 +217,67 @@ def run_tick(
     data_dir = s_dir / "data"
     stage_root = s_dir / "stage" / f"tick-{uuid.uuid4().hex[:12]}"
     stage_root.mkdir(parents=True, exist_ok=True)
+    try:
+        with psycopg.connect(db_dsn) as conn:
+            conn.autocommit = False
 
-    with psycopg.connect(db_dsn) as conn:
-        conn.autocommit = False
-
-        # 1. Thermal gate
-        throttled, temp_c = check_thermal_gate(conn)
-        if throttled:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE vgl.kernel_state SET active_mode = 'thermal_paused', last_tick_at = now() WHERE id = 1"
-                )
-                cur.execute(
-                    "INSERT INTO vgl.tick_journal (mode, outcome, summary) VALUES ('thermal_paused', 'BLOCKED', %s) RETURNING tick_seq",
-                    (f"Thermal gate active ({temp_c}C)",),
-                )
-                tick_seq = cur.fetchone()[0]
-            conn.commit()
-            return {"tick_seq": tick_seq, "outcome": "BLOCKED", "reason": "thermal_paused"}
-
-        # 2. Materialize verified skills (<1s wipe recovery)
-        verified_skills = _fetch_verified_skills(conn)
-        manifest_hash, gen_dir = ensure_materialized(s_dir, verified_skills)
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE vgl.kernel_state SET active_generation_hash = %s, last_tick_at = now() WHERE id = 1",
-                (manifest_hash,),
-            )
-
-        # 3. Pick next pending task
-        task = _fetch_next_task(conn)
-        if not task:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE vgl.kernel_state SET active_mode = 'sleep', last_tick_at = now() WHERE id = 1"
-                )
-                cur.execute(
-                    """
-                    SELECT 1 FROM vgl.tick_journal
-                    WHERE outcome = 'IDLE' AND created_at >= now() - interval '1 hour'
-                    LIMIT 1
-                    """
-                )
-                recent_idle = cur.fetchone()
-                if recent_idle:
-                    cur.execute("SELECT COALESCE(max(tick_seq), 0) FROM vgl.tick_journal")
+            # 1. Thermal gate
+            throttled, temp_c = check_thermal_gate(conn)
+            host_p = compute_host_pressure(s_dir, temp_c)
+            if throttled:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE vgl.kernel_state SET active_mode = 'thermal_paused', last_tick_at = now() WHERE id = 1"
+                    )
+                    cur.execute(
+                        "INSERT INTO vgl.tick_journal (mode, outcome, summary) VALUES ('thermal_paused', 'BLOCKED', %s) RETURNING tick_seq",
+                        (f"Thermal gate active ({temp_c}C)",),
+                    )
                     tick_seq = cur.fetchone()[0]
-                    conn.commit()
-                    shutil.rmtree(stage_root, ignore_errors=True)
-                    return {"tick_seq": tick_seq, "outcome": "IDLE_SKIPPED"}
+                conn.commit()
+                return {"tick_seq": tick_seq, "outcome": "BLOCKED", "reason": "thermal_paused"}
+
+            # 2. Materialize verified skills (<1s wipe recovery)
+            verified_skills = _fetch_verified_skills(conn)
+            manifest_hash, gen_dir = ensure_materialized(s_dir, verified_skills)
+            with conn.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO vgl.tick_journal (mode, outcome, summary) VALUES ('sleep', 'IDLE', 'Hourly heartbeat') RETURNING tick_seq"
+                    "UPDATE vgl.kernel_state SET active_generation_hash = %s, last_tick_at = now() WHERE id = 1",
+                    (manifest_hash,),
                 )
-                tick_seq = cur.fetchone()[0]
-                cur.execute("SELECT vgl.compute_homeostasis_shadow(%s, 0.0)", (tick_seq,))
-            conn.commit()
-            shutil.rmtree(stage_root, ignore_errors=True)
-            return {"tick_seq": tick_seq, "outcome": "IDLE"}
+
+            # 3. Pick next pending task
+            task = _fetch_next_task(conn)
+            if not task:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE vgl.kernel_state SET active_mode = 'sleep', last_tick_at = now() WHERE id = 1"
+                    )
+                    cur.execute(
+                        """
+                        SELECT 1 FROM vgl.tick_journal
+                        WHERE outcome = 'IDLE' AND created_at >= now() - interval '1 hour'
+                        LIMIT 1
+                        """
+                    )
+                    recent_idle = cur.fetchone()
+                    if recent_idle:
+                        cur.execute("SELECT COALESCE(max(tick_seq), 0) FROM vgl.tick_journal")
+                        tick_seq = cur.fetchone()[0]
+                        conn.commit()
+                        return {"tick_seq": tick_seq, "outcome": "IDLE_SKIPPED"}
+                    cur.execute(
+                        "INSERT INTO vgl.tick_journal (mode, outcome, summary) VALUES ('sleep', 'IDLE', 'Hourly heartbeat') RETURNING tick_seq"
+                    )
+                    tick_seq = cur.fetchone()[0]
+                    cur.execute("SELECT vgl.compute_homeostasis_shadow(%s, %s)", (tick_seq, host_p))
+                    cur.execute(
+                        "SELECT 1 FROM vgl.kernel_state WHERE id = 1 AND (last_gc_at IS NULL OR last_gc_at <= now() - interval '6 hours')"
+                    )
+                    if cur.fetchone():
+                        cur.execute("SELECT vgl.apply_selection_pressure(72.0, 0.05)")
+                conn.commit()
+                return {"tick_seq": tick_seq, "outcome": "IDLE"}
 
         task_id = task["id"]
         task_payload = task["payload"]
@@ -307,7 +323,6 @@ def run_tick(
                     )
                     tick_seq = cur.fetchone()[0]
                 conn.commit()
-                shutil.rmtree(stage_root, ignore_errors=True)
                 return {"tick_seq": tick_seq, "outcome": "BLOCKED", "reason": "budget_halted"}
 
             try:
@@ -339,9 +354,8 @@ def run_tick(
                         (task_id, f"Synthesis/preflight failed: {exc}"),
                     )
                     tick_seq = cur.fetchone()[0]
-                    cur.execute("SELECT vgl.compute_homeostasis_shadow(%s, 0.0)", (tick_seq,))
+                    cur.execute("SELECT vgl.compute_homeostasis_shadow(%s, %s)", (tick_seq, host_p))
                 conn.commit()
-                shutil.rmtree(stage_root, ignore_errors=True)
                 return {"tick_seq": tick_seq, "outcome": "FAILED", "error": str(exc)}
 
             cand_script = cand_dir / "candidate.sh"
@@ -508,7 +522,7 @@ def run_tick(
                     wh_spent,
                 ),
             )
-            cur.execute("SELECT vgl.compute_homeostasis_shadow(%s, 0.0)", (tick_seq,))
+            cur.execute("SELECT vgl.compute_homeostasis_shadow(%s, %s)", (tick_seq, host_p))
 
         if verified and match_status != "MATCH":
             new_hash, _ = ensure_materialized(s_dir, _fetch_verified_skills(conn))
@@ -519,5 +533,6 @@ def run_tick(
                 )
 
         conn.commit()
-        shutil.rmtree(stage_root, ignore_errors=True)
         return {"tick_seq": tick_seq, "outcome": outcome, "fastpath": match_status == "MATCH"}
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)

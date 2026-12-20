@@ -26,14 +26,28 @@ _FONT = {
 }
 
 
-def _big_clock(hhmm: str) -> list[str]:
-    return [
-        "  ".join("".join("#" if ch == "#" else " " for ch in _FONT[d][y]) for d in hhmm)
-        for y in range(7)
-    ]
+def _term_size() -> tuple[int, int]:
+    try:
+        sz = os.get_terminal_size(sys.stdout.fileno())
+        return max(60, sz.columns), max(24, sz.lines)
+    except OSError:
+        return 120, 40
+
+
+def _big_clock(hhmm: str, scale_x: int = 2, scale_y: int = 2) -> list[str]:
+    gap = " " * max(2, scale_x)
+    rows = []
+    for y in range(7):
+        line = gap.join(
+            "".join("#" * scale_x if ch == "#" else " " * scale_x for ch in _FONT[d][y])
+            for d in hhmm
+        )
+        rows.extend([line] * scale_y)
+    return rows
 
 
 def render_cockpit(dsn: str | None = None) -> str:
+    cols, rows = _term_size()
     default_dsn = "dbname=amios user=amios_viewer" if Path("/run/postgresql").exists() else "postgresql://postgres@127.0.0.1:5432/amios"
     db_dsn = dsn or os.environ.get("AMI_DB_DSN", default_dsn)
     now_utc = datetime.now(timezone.utc)
@@ -66,6 +80,17 @@ def render_cockpit(dsn: str | None = None) -> str:
                 """
             )
             ticks = cur.fetchall()
+            ticks_title = "RECENT NON-IDLE TICKS:"
+            if not ticks:
+                cur.execute(
+                    """
+                    SELECT tick_seq, mode, outcome, duration_ms, usd_spent, created_at
+                    FROM vgl.v_recent_ticks
+                    LIMIT 6
+                    """
+                )
+                ticks = cur.fetchall()
+                ticks_title = "RECENT TICKS (no non-IDLE in last 50):"
 
     if not row:
         return "AMI OS Cockpit: no kernel_state\n"
@@ -80,11 +105,23 @@ def render_cockpit(dsn: str | None = None) -> str:
         lines.append(
             f"{c_acc}ASK SHADOW:{c_rst} A_stress={float(ask[0]):.4f} | Satya={float(ask[1]):.4f} | Fatigue={float(ask[2]):.4f} | Kaizen={float(ask[3]):.4f}"
         )
-    lines.append(f"{c_dim}{'=' * 96}{c_rst}")
-    for cl in _big_clock(now_utc.strftime("%H:%M")):
-        lines.append(f"    {c_clk}{cl}{c_rst}")
-    lines.append(f"{c_dim}{'=' * 96}{c_rst}")
-    lines.append(f"{c_acc}RECENT NON-IDLE TICKS:{c_rst}")
+    sep = "=" * min(cols - 1, 158)
+    lines.append(f"{c_dim}{sep}{c_rst}")
+    footer_lines = 2 + len(ticks)
+    free_h = max(7, rows - len(lines) - footer_lines - 1)
+    sx = max(1, min(6, (cols - 4) // 29))
+    sy = max(1, min(4, free_h // 7))
+    clk_lines = _big_clock(now_utc.strftime("%H:%M"), sx, sy)
+    pad_total = max(0, free_h - len(clk_lines))
+    pad_top = pad_total // 2
+    pad_bot = pad_total - pad_top
+    lines.extend([""] * pad_top)
+    for cl in clk_lines:
+        pad_left = max(0, (cols - len(cl)) // 2)
+        lines.append(" " * pad_left + f"{c_clk}{cl}{c_rst}")
+    lines.extend([""] * pad_bot)
+    lines.append(f"{c_dim}{sep}{c_rst}")
+    lines.append(f"{c_acc}{ticks_title}{c_rst}")
     for t in ticks:
         ts = t[5].strftime("%H:%M:%S") if hasattr(t[5], "strftime") else str(t[5])[11:19]
         lines.append(f"  #{t[0]:<4} {ts}  {t[1]:<8} {t[2]:<10} {int(t[3] or 0):>5}ms  ${float(t[4] or 0.0):.6f}")
