@@ -186,19 +186,19 @@ class TestRetryMemoryAndPython3(unittest.TestCase):
         try:
             reset_and_load_schema(conn)
             with conn.cursor() as cur:
+                payload_json = json.dumps({
+                    "priority": 99,
+                    "spec": "Write {\"ok\": true}",
+                    "contract": {"name": "test.py3@v1", "output_schema": {"ok": "bool"}},
+                    "input": {},
+                })
                 cur.execute(
                     """
                     INSERT INTO vgl.nodes (kind, slug, title, status, exec_lang, payload)
-                    VALUES (
-                        'task',
-                        'test.py3.retry',
-                        'Test python3 retry',
-                        'pending',
-                        'python3',
-                        '{"priority":99,"spec":"Write {\"ok\": true}","contract":{"name":"test.py3@v1","output_schema":{"ok":"bool"}},"input":{}}'::jsonb
-                    )
+                    VALUES ('task', 'test.py3.retry', 'Test python3 retry', 'pending', 'python3', %s::jsonb)
                     RETURNING id
-                    """
+                    """,
+                    (payload_json,),
                 )
                 task_id = cur.fetchone()[0]
                 cur.execute(

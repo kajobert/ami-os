@@ -218,22 +218,16 @@ def preflight_candidate_code(code: str, exec_lang: str = "bash") -> str:
             Path(tf_path).unlink(missing_ok=True)
     else:
         cmd_py = shutil.which("python3") or sys.executable
-        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
-            tf.write(code)
-            tf_path = tf.name
-        try:
+        with tempfile.TemporaryDirectory(prefix="amios_py_") as tmp_dir:
+            tf_path = Path(tmp_dir) / "candidate.py"
+            tf_path.write_text(code, encoding="utf-8")
             res = subprocess.run(
-                [cmd_py, "-m", "py_compile", tf_path],
+                [cmd_py, "-m", "py_compile", str(tf_path)],
                 capture_output=True,
                 text=True,
                 timeout=5,
             )
             if res.returncode != 0:
                 raise PreflightError(f"py_compile failed: {(res.stderr or res.stdout).strip()}")
-        finally:
-            Path(tf_path).unlink(missing_ok=True)
-            pycache = Path(tf_path).parent / "__pycache__"
-            if pycache.exists():
-                shutil.rmtree(pycache, ignore_errors=True)
 
     return lang
