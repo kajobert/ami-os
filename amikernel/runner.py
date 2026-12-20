@@ -472,6 +472,19 @@ def run_tick(
                     )
                     system_msg = "You are AMI-OS Hands. Output only executable script code starting with #! (no markdown fences)."
 
+                ordered_skills = sorted(
+                    verified_skills,
+                    key=lambda s: (0 if (s.get("slug") and s["slug"] in task_payload.get("spec", "")) else 1),
+                )
+                skill_lines = [
+                    f"- {s['slug']}: out={json.dumps((s['payload'].get('contract') or {}).get('output_schema', {}))}"
+                    for s in ordered_skills[:25]
+                    if s.get("slug")
+                ]
+                skills_hint = (
+                    "Verified skills (/gen/bin/vgl-call <slug> <in> <out>):\n" + "\n".join(skill_lines) + "\n"
+                ) if skill_lines else ""
+
                 try:
                     provider = build_provider(provider_mode)
                     spec_txt = task_payload.get("spec", "")
@@ -479,6 +492,7 @@ def run_tick(
                         f"Task: {task['title']}\n"
                         f"Spec: {spec_txt}\n"
                         f"Contract: {json.dumps(contract or {})}\n"
+                        f"{skills_hint}"
                         f"{retry_hint}"
                         f"{io_hint}"
                     )

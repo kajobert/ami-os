@@ -37,7 +37,14 @@ class _FakeCursor:
         if "FROM vgl.kernel_state" in s and "thermal_throttled" in s:
             self._last_rows = [(False,)]
         elif "FROM vgl.nodes" in s and "kind = 'skill'" in s:
-            self._last_rows = []
+            self._last_rows = [(
+                "44444444-4444-4444-4444-444444444444",
+                "skill.helper",
+                "Helper",
+                "#!/bin/bash\ntrue",
+                "bash",
+                {"contract": {"name": "helper.c@v1", "output_schema": {"gen_readonly": "bool"}}},
+            )]
         elif "FROM vgl.nodes n" in s and "n.kind = 'task'" in s:
             t = self.state["task"]
             self._last_rows = [(t["id"], t["slug"], t["title"], t["exec_lang"], t["payload"])]
@@ -157,6 +164,8 @@ class TestRetryMemoryAndPython3(unittest.TestCase):
             ):
                 r1 = run_tick(dsn="dbname=fake", state_dir=tmp_dir, provider_mode="replay")
                 self.assertEqual(r1["outcome"], "FAILED")
+                self.assertIn("skill.helper", prompts[0])
+                self.assertIn("gen_readonly", prompts[0])
                 self.assertEqual(state["task"]["payload"]["fail_count"], 1)
                 self.assertIn("IndexError: list index out of range", state["task"]["payload"]["last_candidate_error"])
 
