@@ -418,18 +418,18 @@ def run_tick(
         usd_spent = 0.0
         wh_spent = 0.0
 
-        if match_status == "MATCH" and matched_skill is not None:
-            used_skill_id = matched_skill["id"]
-            slug = matched_skill["slug"]
-            res = _run_in_bwrap(
-                gen_dir,
-                stage_root,
-                data_dir,
-                ["/gen/bin/vgl-call", slug, "/stage/candidate/in.json", "/stage/candidate/out.json"],
-                zone="candidate",
-                env_extra={"AMI_CALL_TRACE_FILE": "/stage/candidate/call_trace.jsonl"},
-            )
-        else:
+            if match_status == "MATCH" and matched_skill is not None:
+                used_skill_id = matched_skill["id"]
+                slug = matched_skill["slug"]
+                res = _run_in_bwrap(
+                    gen_dir,
+                    stage_root,
+                    data_dir,
+                    ["/gen/bin/vgl-call", slug, "/stage/candidate/in.json", "/stage/candidate/out.json"],
+                    zone="candidate",
+                    env_extra={"AMI_CALL_TRACE_FILE": "/stage/candidate/call_trace.jsonl"},
+                )
+            else:
             # 5. LLM Synthesis Path (budget-gated, opaque verifier)
             req_id = f"tick-{uuid.uuid4().hex}"
             try:
