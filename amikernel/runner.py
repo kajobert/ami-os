@@ -195,14 +195,133 @@ def _record_calls_skill_dag(
             )
             row = cur.fetchone()
             if row:
+                callee_id = str(row[0])
                 cur.execute(
                     """
                     INSERT INTO vgl.edges (src_id, dst_id, rel)
                     VALUES (%s::uuid, %s::uuid, 'CALLS_SKILL')
                     ON CONFLICT (src_id, dst_id, rel) DO UPDATE SET last_used_at = now()
                     """,
-                    (caller_skill_id, str(row[0])),
+                    (caller_skill_id, callee_id),
                 )
+                if callee_id != caller_skill_id:
+                    cur.execute(
+                        """
+                        UPDATE vgl.nodes
+                        SET payload = jsonb_set(
+                                payload,
+                                '{reuse_count}',
+                                to_jsonb(COALESCE((payload->>'reuse_count')::int, 0) + 1)
+                            ),
+                            last_used_at = now(),
+                            updated_at = now()
+                        WHERE id = %s::uuid
+                        """,
+                        (callee_id,),
+                    )
+
+
+def _reverify_oldest_skill(
+    conn: psycopg.Connection,
+    gen_dir: Path,
+    stage_root: Path,
+    data_dir: Path,
+    host_p: float,
+    t0: float,
+) -> dict[str, Any] | None:
+    """Run 0-token periodic bwrap re-verification on the stalest verified skill (max 1x/6h)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM vgl.tick_journal WHERE mode = 'drive' AND created_at >= now() - interval '6 hours' LIMIT 1"
+        )
+        if cur.fetchone():
+            return None
+        cur.execute(
+            """
+            SELECT s.id::text, s.slug, t.id::text, t.payload
+            FROM vgl.nodes s
+            JOIN vgl.edges e ON e.dst_id = s.id AND e.rel = 'SOLVED_BY'
+            JOIN vgl.nodes t ON t.id = e.src_id AND t.kind = 'task'
+            WHERE s.kind = 'skill'
+              AND s.status = 'verified'
+              AND s.last_used_at <= now() - interval '12 hours'
+            ORDER BY s.last_used_at ASC, t.created_at ASC
+            LIMIT 1
+            """
+        )
+        row = cur.fetchone()
+    if not row:
+        return None
+
+    skill_id, skill_slug, src_task_id, src_payload = row[0], row[1], row[2], row[3] or {}
+    cand_dir = stage_root / "candidate"
+    cand_dir.mkdir(parents=True, exist_ok=True)
+    (cand_dir / "in.json").write_text(
+        json.dumps(src_payload.get("input", {})), encoding="utf-8", newline="\n"
+    )
+    res = _run_in_bwrap(
+        gen_dir,
+        stage_root,
+        data_dir,
+        ["/gen/bin/vgl-call", skill_slug, "/stage/candidate/in.json", "/stage/candidate/out.json"],
+        zone="candidate",
+        env_extra={"AMI_CALL_TRACE_FILE": "/stage/candidate/call_trace.jsonl"},
+    )
+    out_file = cand_dir / "out.json"
+    verified = False
+    verify_err = ""
+    if res.returncode == 0 and out_file.exists():
+        try:
+            out_data = json.loads(out_file.read_text(encoding="utf-8"))
+            validate_contract_io(src_payload.get("contract"), task_output=out_data)
+            _, verify_code = _fetch_opaque_verifier(conn, src_task_id)
+            if verify_code:
+                ver_script = stage_root / "verifier" / "verify.sh"
+                ver_script.parent.mkdir(parents=True, exist_ok=True)
+                ver_script.write_text(verify_code, encoding="utf-8", newline="\n")
+                os.chmod(ver_script, 0o555)
+                vres = _run_in_bwrap(
+                    gen_dir,
+                    stage_root,
+                    data_dir,
+                    ["/stage/verifier/verify.sh"],
+                    zone="verifier",
+                )
+                verified = vres.returncode == 0
+                if not verified:
+                    verify_err = vres.stderr.strip()
+            else:
+                verified = True
+        except (json.JSONDecodeError, ContractValidationError) as exc:
+            verify_err = str(exc)
+    else:
+        verify_err = res.stderr.strip() or f"Skill exited {res.returncode}"
+
+    outcome = "VERIFIED" if verified else "FAILED"
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    with conn.cursor() as cur:
+        cur.execute("SELECT nextval('vgl.tick_journal_tick_seq_seq')")
+        tick_seq = cur.fetchone()[0]
+        cur.execute("SELECT set_config('vgl.current_tick_seq', %s, true)", (str(tick_seq),))
+        cur.execute("UPDATE vgl.kernel_state SET active_mode = 'drive', last_tick_at = now() WHERE id = 1")
+        cur.execute("UPDATE vgl.nodes SET last_used_at = now(), updated_at = now() WHERE id = %s::uuid", (skill_id,))
+        cur.execute(
+            """
+            INSERT INTO vgl.tick_journal (tick_seq, mode, task_id, skill_id, outcome, summary, duration_ms, usd_spent, wh_spent)
+            VALUES (%s, 'drive', %s::uuid, %s::uuid, %s, %s, %s, 0, 0)
+            """,
+            (
+                tick_seq,
+                src_task_id,
+                skill_id,
+                outcome,
+                f"0-token re-verify {skill_slug}" if verified else f"Re-verify failed {skill_slug}: {verify_err[:300]}",
+                duration_ms,
+            ),
+        )
+        cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real)", (tick_seq, host_p))
+    conn.commit()
+    return {"tick_seq": tick_seq, "mode": "drive", "outcome": outcome, "skill": skill_slug}
 
 
 def run_tick(
@@ -249,6 +368,9 @@ def run_tick(
             # 3. Pick next pending task
             task = _fetch_next_task(conn)
             if not task:
+                drive_res = _reverify_oldest_skill(conn, gen_dir, stage_root, data_dir, host_p, t0)
+                if drive_res is not None:
+                    return drive_res
                 with conn.cursor() as cur:
                     cur.execute(
                         "UPDATE vgl.kernel_state SET active_mode = 'sleep', last_tick_at = now() WHERE id = 1"
@@ -307,8 +429,6 @@ def run_tick(
                 zone="candidate",
                 env_extra={"AMI_CALL_TRACE_FILE": "/stage/candidate/call_trace.jsonl"},
             )
-            if used_skill_id:
-                _record_calls_skill_dag(conn, used_skill_id, trace_file)
         else:
             # 5. LLM Synthesis Path (budget-gated, opaque verifier)
             req_id = f"tick-{uuid.uuid4().hex}"
@@ -473,6 +593,7 @@ def run_tick(
                         """,
                         (used_skill_id,),
                     )
+                    _record_calls_skill_dag(conn, used_skill_id, trace_file)
 
                 if bool(task_payload.get("store_fact")) and out_data is not None:
                     cur.execute(

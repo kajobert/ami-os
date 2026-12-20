@@ -223,6 +223,41 @@ class TestDbDecayRewindBudget(unittest.TestCase):
             self.assertEqual(picked2["slug"], "main.task")
         self.conn.commit()
 
+    def test_periodic_drive_reverification_and_calls_skill_reuse(self) -> None:
+        from pathlib import Path
+        from amikernel.runner import _fetch_next_task, _record_calls_skill_dag
+        from tests.helpers import ROOT, cleanup_temp_state_dir, make_temp_state_dir
+
+        tmp_dir = make_temp_state_dir()
+        try:
+            trace = tmp_dir / "stage" / "candidate" / "call_trace.jsonl"
+            trace.write_text('{"skill":"sk.caller","depth":1}\n{"skill":"sk.helper","depth":2}\n', encoding="utf-8")
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO vgl.nodes (kind, slug, title, status, payload) VALUES ('skill', 'sk.caller', 'Caller', 'verified', '{\"reuse_count\":0}'::jsonb) RETURNING id"
+                )
+                caller_id = str(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO vgl.nodes (kind, slug, title, status, payload) VALUES ('skill', 'sk.helper', 'Helper', 'verified', '{\"reuse_count\":0}'::jsonb) RETURNING id"
+                )
+                helper_id = str(cur.fetchone()[0])
+            _record_calls_skill_dag(self.conn, caller_id, trace)
+            with self.conn.cursor() as cur:
+                cur.execute("SELECT (payload->>'reuse_count')::int FROM vgl.nodes WHERE id = %s::uuid", (caller_id,))
+                self.assertEqual(cur.fetchone()[0], 0)
+                cur.execute("SELECT (payload->>'reuse_count')::int FROM vgl.nodes WHERE id = %s::uuid", (helper_id,))
+                self.assertEqual(cur.fetchone()[0], 1)
+
+                cur.execute((ROOT / "sql" / "seeds" / "genesis_seed.sql").read_text(encoding="utf-8"))
+                cur.execute((ROOT / "sql" / "seeds" / "school_wave1.sql").read_text(encoding="utf-8"))
+                cur.execute("UPDATE vgl.nodes SET status = 'verified' WHERE slug LIKE 'boot.%' OR slug = 'seed.bench.latest_full_backup'")
+                picked = _fetch_next_task(self.conn)
+                self.assertIsNotNone(picked)
+                self.assertEqual(picked["slug"], "school.c1.host_health_snapshot")
+            self.conn.commit()
+        finally:
+            cleanup_temp_state_dir(tmp_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

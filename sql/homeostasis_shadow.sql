@@ -107,7 +107,7 @@ BEGIN
 
     SELECT count(*) FILTER (WHERE outcome = 'VERIFIED'), count(*) FILTER (WHERE outcome = 'FAILED'),
            COALESCE(EXTRACT(EPOCH FROM (now() - max(created_at) FILTER (WHERE outcome = 'VERIFIED'))) / 3600.0, 0.0)
-    INTO v_ok, v_bad, v_age_h FROM vgl.tick_journal WHERE mode = 'task';
+    INTO v_ok, v_bad, v_age_h FROM vgl.tick_journal WHERE mode IN ('task', 'drive');
 
     SELECT CASE WHEN count(*) = 0 OR v_ok = 0 THEN 0.0
                 ELSE count(*) FILTER (WHERE EXISTS (
