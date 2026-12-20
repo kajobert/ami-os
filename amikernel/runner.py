@@ -270,7 +270,7 @@ def run_tick(
                         "INSERT INTO vgl.tick_journal (mode, outcome, summary) VALUES ('sleep', 'IDLE', 'Hourly heartbeat') RETURNING tick_seq"
                     )
                     tick_seq = cur.fetchone()[0]
-                    cur.execute("SELECT vgl.compute_homeostasis_shadow(%s, %s)", (tick_seq, host_p))
+                    cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real)", (tick_seq, host_p))
                     cur.execute(
                         "SELECT 1 FROM vgl.kernel_state WHERE id = 1 AND (last_gc_at IS NULL OR last_gc_at <= now() - interval '6 hours')"
                     )
@@ -354,7 +354,7 @@ def run_tick(
                         (task_id, f"Synthesis/preflight failed: {exc}"),
                     )
                     tick_seq = cur.fetchone()[0]
-                    cur.execute("SELECT vgl.compute_homeostasis_shadow(%s, %s)", (tick_seq, host_p))
+                    cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real)", (tick_seq, host_p))
                 conn.commit()
                 return {"tick_seq": tick_seq, "outcome": "FAILED", "error": str(exc)}
 
@@ -522,7 +522,7 @@ def run_tick(
                     wh_spent,
                 ),
             )
-            cur.execute("SELECT vgl.compute_homeostasis_shadow(%s, %s)", (tick_seq, host_p))
+            cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real)", (tick_seq, host_p))
 
         if verified and match_status != "MATCH":
             new_hash, _ = ensure_materialized(s_dir, _fetch_verified_skills(conn))
