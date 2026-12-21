@@ -16,6 +16,22 @@ class OfflineViolationError(RuntimeError):
     """Raised when an LLM call is attempted in OfflineProvider mode."""
 
 
+def classify_paradigm(model_id: str, mode: str = "") -> str:
+    """Classify model architecture paradigm for multi-paradigm benchmark metadata."""
+    if mode == "offline":
+        return "local_vgl"
+    if mode == "replay":
+        return "replay_fixture"
+    m = (model_id or "").lower()
+    if any(tok in m for tok in ("mercury", "diffusion", "llada", "dlm", "dream-7b")):
+        return "dllm"
+    if any(tok in m for tok in ("lfm", "liquid")):
+        return "liquid"
+    if any(tok in m for tok in ("mamba", "granite-4", "rwkv")):
+        return "ssm_recurrent"
+    return "transformer"
+
+
 @dataclass
 class InferenceResult:
     text: str
@@ -24,6 +40,8 @@ class InferenceResult:
     cost_usd: float = 0.0
     energy_wh: float | None = None
     energy_status: str = "SETTLED"  # SETTLED or UNKNOWN
+    model_id: str = "unknown"
+    paradigm: str = "transformer"
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -141,6 +159,8 @@ class OpenRouterProvider(InferenceProvider):
             cost_usd=cost,
             energy_wh=0.0,
             energy_status="SETTLED",
+            model_id=self.model,
+            paradigm=classify_paradigm(self.model),
             raw=data,
         )
 
@@ -214,6 +234,8 @@ class LocalProvider(InferenceProvider):
             cost_usd=0.0,
             energy_wh=energy_wh,
             energy_status=energy_status,
+            model_id=self.model,
+            paradigm=classify_paradigm(self.model),
             raw=data,
         )
 
@@ -242,6 +264,7 @@ class RecordReplayProvider(InferenceProvider):
             raise RuntimeError(f"RecordReplayProvider exhausted at index {self._idx}")
         rec = self._records[self._idx]
         self._idx += 1
+        rec_model = rec.get("model_id", "replay")
         return InferenceResult(
             text=rec.get("text", ""),
             tokens_in=int(rec.get("tokens_in", 0)),
@@ -249,6 +272,8 @@ class RecordReplayProvider(InferenceProvider):
             cost_usd=float(rec.get("cost_usd", 0.0)),
             energy_wh=rec.get("energy_wh", 0.0),
             energy_status=rec.get("energy_status", "SETTLED"),
+            model_id=rec_model,
+            paradigm=classify_paradigm(rec_model, "replay"),
             raw=rec,
         )
 

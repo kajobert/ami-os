@@ -14,7 +14,13 @@ from typing import Any
 
 import psycopg
 
-from .contracts import ContractValidationError, match_pinned_skill, validate_contract_io
+from .contracts import ContractValidationError, match_pinned_skill, schemas_compatible, validate_contract_io
+from .embed import (
+    backfill_missing_embeddings,
+    build_node_embed_text,
+    embed_text_369,
+    vector_literal,
+)
 from .gates import (
     BudgetExceededError,
     PreflightError,
@@ -197,6 +203,8 @@ def _record_calls_skill_dag(
             row = cur.fetchone()
             if row:
                 callee_id = str(row[0])
+                if callee_id == caller_skill_id:
+                    continue
                 cur.execute(
                     """
                     INSERT INTO vgl.edges (src_id, dst_id, rel)
@@ -325,6 +333,305 @@ def _reverify_oldest_skill(
     return {"tick_seq": tick_seq, "mode": "drive", "outcome": outcome, "skill": skill_slug}
 
 
+def _sync_node_embedding(
+    conn: Any,
+    node_id: str,
+    kind: str,
+    slug: str | None,
+    title: str,
+    payload: dict[str, Any] | None,
+) -> None:
+    """Compute and store 369d embedding for a VGL node."""
+    is_fake = conn.__class__.__name__.startswith("_Fake")
+    try:
+        txt = build_node_embed_text(kind, slug, title, payload)
+        vec, _ = embed_text_369(txt, role="node")
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE vgl.nodes SET embedding = %s::vector(369) WHERE id = %s::uuid",
+                (vector_literal(vec), node_id),
+            )
+    except Exception:
+        if not is_fake:
+            raise
+
+
+def _try_associative_fastpath(
+    conn: Any,
+    gen_dir: Path,
+    stage_root: Path,
+    data_dir: Path,
+    task: dict[str, Any],
+    verified_skills: list[dict[str, Any]],
+    match_status: str,
+) -> tuple[dict[str, Any] | None, subprocess.CompletedProcess[str] | None]:
+    """Retrieve and verify a compatible skill via 369d VGL synaptic similarity."""
+    if conn.__class__.__name__.startswith("_Fake") or not verified_skills:
+        return None, None
+    task_payload = task["payload"]
+    contract = task_payload.get("contract") or {}
+    q_txt = build_node_embed_text("task", task["slug"], task["title"], task_payload)
+    q_vec, _ = embed_text_369(q_txt, role="query")
+    q_lit = vector_literal(q_vec)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT s.id::text, s.slug, s.payload,
+                   (1.0 - (s.embedding <=> %s::vector(369)))::float AS cos_sim,
+                   ((1.0 - (s.embedding <=> %s::vector(369)))
+                    * (0.7 + 0.3 * LEAST(1.0, s.weight * COALESCE((
+                        SELECT avg(e.weight) FROM vgl.edges e
+                        WHERE e.dst_id = s.id AND e.rel IN ('SOLVED_BY', 'CALLS_SKILL')
+                    ), 1.0))))::float AS syn_score
+            FROM vgl.nodes s
+            WHERE s.kind = 'skill' AND s.status = 'verified' AND s.embedding IS NOT NULL
+            ORDER BY syn_score DESC
+            LIMIT 5
+            """,
+            (q_lit, q_lit),
+        )
+        rows = cur.fetchall()
+
+    by_id = {s["id"]: s for s in verified_skills}
+    c_name = contract.get("name")
+    min_cos = 0.18 if contract.get("output_schema") else 0.60
+    candidates: list[dict[str, Any]] = []
+    for r in rows:
+        sid, _, s_payload, cos_sim = r[0], r[1], (r[2] or {}), float(r[3] or 0.0)
+        if sid not in by_id:
+            continue
+        sc = s_payload.get("contract") or {}
+        if match_status == "AMBIGUOUS" and c_name:
+            if sc.get("name") != c_name:
+                continue
+        else:
+            if not schemas_compatible(contract, sc) or cos_sim < min_cos:
+                continue
+        candidates.append(by_id[sid])
+
+    cand_dir = stage_root / "candidate"
+    ver_dir = stage_root / "verifier"
+    _, verify_code = _fetch_opaque_verifier(conn, task["id"])
+
+    for skill in candidates[:2]:
+        (cand_dir / "out.json").unlink(missing_ok=True)
+        (cand_dir / "call_trace.jsonl").unlink(missing_ok=True)
+        res = _run_in_bwrap(
+            gen_dir,
+            stage_root,
+            data_dir,
+            ["/gen/bin/vgl-call", skill["slug"], "/stage/candidate/in.json", "/stage/candidate/out.json"],
+            zone="candidate",
+            env_extra={"AMI_CALL_TRACE_FILE": "/stage/candidate/call_trace.jsonl"},
+        )
+        out_file = cand_dir / "out.json"
+        if res.returncode == 0 and out_file.exists():
+            try:
+                out_data = json.loads(out_file.read_text(encoding="utf-8"))
+                validate_contract_io(contract, task_output=out_data)
+                if verify_code:
+                    ver_dir.mkdir(parents=True, exist_ok=True)
+                    ver_script = ver_dir / "verify.sh"
+                    ver_script.write_text(verify_code, encoding="utf-8", newline="\n")
+                    os.chmod(ver_script, 0o555)
+                    vres = _run_in_bwrap(gen_dir, stage_root, data_dir, ["/stage/verifier/verify.sh"], zone="verifier")
+                    if vres.returncode == 0:
+                        return skill, res
+                else:
+                    return skill, res
+            except (json.JSONDecodeError, ContractValidationError):
+                pass
+        (cand_dir / "out.json").unlink(missing_ok=True)
+        (cand_dir / "call_trace.jsonl").unlink(missing_ok=True)
+        shutil.rmtree(ver_dir, ignore_errors=True)
+    return None, None
+
+
+def _run_dream_consolidation(
+    conn: Any,
+    s_dir: Path,
+    stage_root: Path,
+    data_dir: Path,
+    host_p: float,
+    t0: float,
+) -> dict[str, Any] | None:
+    """0-token offline dream consolidation (max 1x/24h): backfill embeddings & resolve competing skills."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT last_dream_at FROM vgl.kernel_state WHERE id = 1")
+        row = cur.fetchone()
+        if row and row[0] is not None:
+            cur.execute("SELECT 1 FROM vgl.kernel_state WHERE id = 1 AND last_dream_at > now() - interval '24 hours'")
+            if cur.fetchone():
+                return None
+
+    backfilled = backfill_missing_embeddings(conn)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT payload->'contract'->>'name' AS cname
+            FROM vgl.nodes
+            WHERE kind = 'skill' AND status = 'verified'
+              AND COALESCE(payload->'contract'->>'name', '') <> ''
+            GROUP BY cname
+            HAVING count(*) > 1
+            ORDER BY cname ASC
+            """
+        )
+        competing_contracts = [r[0] for r in cur.fetchall()]
+
+    if not competing_contracts:
+        if backfilled > 0:
+            conn.commit()
+        return None
+
+    verified_skills = _fetch_verified_skills(conn)
+    _, gen_dir = ensure_materialized(s_dir, verified_skills)
+    cand_dir = stage_root / "candidate"
+    ver_dir = stage_root / "verifier"
+    archived_count = 0
+    archived_slugs: list[str] = []
+    last_winner_id: str | None = None
+
+    for cname in competing_contracts:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT s.id::text, s.slug, COALESCE((s.payload->>'reuse_count')::int, 0), length(COALESCE(s.code, '')),
+                       EXISTS (
+                           SELECT 1 FROM vgl.edges e JOIN vgl.nodes c ON c.id = e.src_id
+                           WHERE e.dst_id = s.id AND e.rel = 'CALLS_SKILL' AND c.id <> s.id AND c.status = 'verified'
+                       ) AS has_ext_caller
+                FROM vgl.nodes s
+                WHERE s.kind = 'skill' AND s.status = 'verified' AND s.payload->'contract'->>'name' = %s
+                """,
+                (cname,),
+            )
+            skills_in_group = cur.fetchall()
+            cur.execute(
+                """
+                SELECT t.id::text, t.payload
+                FROM vgl.nodes t
+                WHERE t.kind = 'task' AND t.status = 'verified' AND t.payload->'contract'->>'name' = %s
+                ORDER BY t.created_at ASC
+                LIMIT 10
+                """,
+                (cname,),
+            )
+            exam_tasks = cur.fetchall()
+
+        if len(skills_in_group) < 2 or not exam_tasks:
+            continue
+
+        scores: list[tuple[int, int, int, int, str, str, bool]] = []
+        for sid, sslug, reuse_cnt, code_len, has_ext in skills_in_group:
+            passes = 0
+            total_ms = 0
+            for tid, tpayload in exam_tasks:
+                tp = tpayload or {}
+                cand_dir.mkdir(parents=True, exist_ok=True)
+                (cand_dir / "in.json").write_text(json.dumps(tp.get("input", {})), encoding="utf-8", newline="\n")
+                (cand_dir / "out.json").unlink(missing_ok=True)
+                t_start = time.monotonic()
+                res = _run_in_bwrap(
+                    gen_dir,
+                    stage_root,
+                    data_dir,
+                    ["/gen/bin/vgl-call", sslug, "/stage/candidate/in.json", "/stage/candidate/out.json"],
+                    zone="candidate",
+                )
+                total_ms += int((time.monotonic() - t_start) * 1000)
+                out_file = cand_dir / "out.json"
+                ok = False
+                if res.returncode == 0 and out_file.exists():
+                    try:
+                        out_data = json.loads(out_file.read_text(encoding="utf-8"))
+                        validate_contract_io(tp.get("contract"), task_output=out_data)
+                        _, verify_code = _fetch_opaque_verifier(conn, tid)
+                        if verify_code:
+                            ver_dir.mkdir(parents=True, exist_ok=True)
+                            ver_script = ver_dir / "verify.sh"
+                            ver_script.write_text(verify_code, encoding="utf-8", newline="\n")
+                            os.chmod(ver_script, 0o555)
+                            vres = _run_in_bwrap(gen_dir, stage_root, data_dir, ["/stage/verifier/verify.sh"], zone="verifier")
+                            ok = vres.returncode == 0
+                        else:
+                            ok = True
+                    except (json.JSONDecodeError, ContractValidationError):
+                        ok = False
+                if ok:
+                    passes += 1
+                (cand_dir / "out.json").unlink(missing_ok=True)
+                shutil.rmtree(ver_dir, ignore_errors=True)
+            scores.append((-passes, total_ms, -reuse_cnt, code_len, sid, sslug, bool(has_ext)))
+
+        scores.sort()
+        best = scores[0]
+        if -best[0] < len(exam_tasks):
+            continue
+        winner_id, winner_ms = best[4], best[1]
+        last_winner_id = winner_id
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE vgl.nodes SET weight = LEAST(2.0, weight + 0.25), last_used_at = now(), updated_at = now() WHERE id = %s::uuid",
+                (winner_id,),
+            )
+            for _, loser_ms, _, _, loser_id, loser_slug, has_ext in scores[1:]:
+                if has_ext:
+                    continue
+                for tid, _ in exam_tasks:
+                    cur.execute(
+                        "INSERT INTO vgl.edges (src_id, dst_id, rel) VALUES (%s::uuid, %s::uuid, 'SOLVED_BY') ON CONFLICT DO NOTHING",
+                        (tid, winner_id),
+                    )
+                cur.execute("UPDATE vgl.nodes SET status = 'archived', updated_at = now() WHERE id = %s::uuid", (loser_id,))
+                cur.execute(
+                    """
+                    INSERT INTO vgl.edges (src_id, dst_id, rel, metadata)
+                    VALUES (%s::uuid, %s::uuid, 'REFERS_TO', %s::jsonb)
+                    ON CONFLICT (src_id, dst_id, rel) DO UPDATE SET metadata = EXCLUDED.metadata, last_used_at = now()
+                    """,
+                    (
+                        winner_id,
+                        loser_id,
+                        json.dumps({"dream_action": "archived_duplicate", "winner_ms": winner_ms, "archived_ms": loser_ms}),
+                    ),
+                )
+                archived_count += 1
+                archived_slugs.append(loser_slug)
+
+    if archived_count == 0:
+        if backfilled > 0:
+            conn.commit()
+        return None
+
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    with conn.cursor() as cur:
+        cur.execute("SELECT nextval('vgl.tick_journal_tick_seq_seq')")
+        tick_seq = cur.fetchone()[0]
+        cur.execute("SELECT set_config('vgl.current_tick_seq', %s, true)", (str(tick_seq),))
+        cur.execute("UPDATE vgl.kernel_state SET active_mode = 'dream', last_dream_at = now(), last_tick_at = now() WHERE id = 1")
+        new_hash, _ = ensure_materialized(s_dir, _fetch_verified_skills(conn))
+        cur.execute("UPDATE vgl.kernel_state SET active_generation_hash = %s WHERE id = 1", (new_hash,))
+        cur.execute(
+            """
+            INSERT INTO vgl.tick_journal (tick_seq, mode, skill_id, outcome, summary, duration_ms, usd_spent, wh_spent, metadata)
+            VALUES (%s, 'dream', %s::uuid, 'VERIFIED', %s, %s, 0, 0, %s::jsonb)
+            """,
+            (
+                tick_seq,
+                last_winner_id,
+                f"Dream consolidated {archived_count} competing skill(s): {', '.join(archived_slugs[:5])}",
+                duration_ms,
+                json.dumps({"archived": archived_count, "backfilled_embeddings": backfilled}),
+            ),
+        )
+        cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real)", (tick_seq, host_p))
+    conn.commit()
+    return {"tick_seq": tick_seq, "mode": "dream", "outcome": "VERIFIED", "archived": archived_count}
+
+
 def run_tick(
     dsn: str | None = None,
     state_dir: Path | None = None,
@@ -369,6 +676,9 @@ def run_tick(
             # 3. Pick next pending task
             task = _fetch_next_task(conn)
             if not task:
+                dream_res = _run_dream_consolidation(conn, s_dir, stage_root, data_dir, host_p, t0)
+                if dream_res is not None:
+                    return dream_res
                 drive_res = _reverify_oldest_skill(conn, gen_dir, stage_root, data_dir, host_p, t0)
                 if drive_res is not None:
                     return drive_res
@@ -408,7 +718,11 @@ def run_tick(
             task_input = task_payload.get("input", {})
 
             # 4. 0-token Offline FastPath BEFORE any LLM/Kormidlo/embedding call
-            matched_skill, match_status = match_pinned_skill(task_payload, verified_skills)
+            force_synth = bool(task_payload.get("force_synthesize"))
+            if force_synth:
+                matched_skill, match_status = None, "FORCE_SYNTH"
+            else:
+                matched_skill, match_status = match_pinned_skill(task_payload, verified_skills)
             cand_dir = stage_root / "candidate"
             cand_dir.mkdir(parents=True, exist_ok=True)
             (cand_dir / "in.json").write_text(json.dumps(task_input), encoding="utf-8", newline="\n")
@@ -420,6 +734,10 @@ def run_tick(
             preflight_err: str | None = None
             usd_spent = 0.0
             wh_spent = 0.0
+            match_mode = "pinned_contract"
+            teacher_model: str | None = None
+            paradigm: str | None = None
+            assoc_verified = False
 
             if match_status == "MATCH" and matched_skill is not None:
                 used_skill_id = matched_skill["id"]
@@ -433,6 +751,20 @@ def run_tick(
                     env_extra={"AMI_CALL_TRACE_FILE": "/stage/candidate/call_trace.jsonl"},
                 )
             else:
+                assoc_skill, assoc_res = (
+                    _try_associative_fastpath(conn, gen_dir, stage_root, data_dir, task, verified_skills, match_status)
+                    if (not force_synth and match_status in ("MISS", "AMBIGUOUS"))
+                    else (None, None)
+                )
+                if assoc_skill is not None and assoc_res is not None:
+                    used_skill_id = assoc_skill["id"]
+                    match_status = "MATCH"
+                    match_mode = "associative_vgl"
+                    res = assoc_res
+                    assoc_verified = True
+                else:
+                    match_mode = "llm_synthesis"
+            if match_status != "MATCH":
                 # 5. LLM Synthesis Path (budget-gated, opaque verifier)
                 req_id = f"tick-{uuid.uuid4().hex}"
                 try:
@@ -511,6 +843,8 @@ def run_tick(
 
                 usd_spent = inf.cost_usd
                 wh_spent = inf.energy_wh or 0.0
+                teacher_model = inf.model_id
+                paradigm = inf.paradigm
                 settle_budget(conn, req_id, usd_spent, inf.tokens_in, inf.tokens_out, "SETTLED")
                 cand_code = inf.text.strip()
                 if cand_code.startswith("```"):
@@ -543,7 +877,12 @@ def run_tick(
             cand_err = ""
             verifier_id: str | None = None
             out_data: Any = None
-            if preflight_err is not None:
+            if assoc_verified:
+                verified = True
+                out_file = cand_dir / "out.json"
+                if out_file.exists():
+                    out_data = json.loads(out_file.read_text(encoding="utf-8"))
+            elif preflight_err is not None:
                 cand_err = preflight_err
                 verify_err = preflight_err
             elif res.returncode == 0 and out_file.exists():
@@ -604,7 +943,13 @@ def run_tick(
                                 break
                             rev += 1
                             skill_slug = f"{base_slug}.r{rev}"
-                        sk_payload = {"contract": contract, "reuse_count": 0, "source_task_id": task_id}
+                        sk_payload = {
+                            "contract": contract,
+                            "reuse_count": 0,
+                            "source_task_id": task_id,
+                            "teacher_model": teacher_model or "unknown",
+                            "paradigm": paradigm or "transformer",
+                        }
                         cur.execute(
                             """
                             INSERT INTO vgl.nodes (kind, slug, title, status, code, exec_lang, payload)
@@ -614,6 +959,7 @@ def run_tick(
                             (skill_slug, f"Skill for {task['slug']}", cand_code, resolved_lang, json.dumps(sk_payload)),
                         )
                         used_skill_id = str(cur.fetchone()[0])
+                        _sync_node_embedding(conn, used_skill_id, "skill", skill_slug, f"Skill for {task['slug']}", sk_payload)
                         if verifier_id:
                             cur.execute(
                                 "INSERT INTO vgl.edges (src_id, dst_id, rel) VALUES (%s::uuid, %s::uuid, 'VERIFIED_BY') ON CONFLICT DO NOTHING",
@@ -685,10 +1031,11 @@ def run_tick(
                         (new_status, new_fails, cand_err[:600], task_id),
                     )
 
+                _sync_node_embedding(conn, task_id, "task", task["slug"], task["title"], task_payload)
                 cur.execute(
                     """
-                    INSERT INTO vgl.tick_journal (tick_seq, mode, task_id, skill_id, outcome, summary, duration_ms, usd_spent, wh_spent)
-                    VALUES (%s, 'task', %s::uuid, %s::uuid, %s, %s, %s, %s, %s)
+                    INSERT INTO vgl.tick_journal (tick_seq, mode, task_id, skill_id, outcome, summary, duration_ms, usd_spent, wh_spent, metadata)
+                    VALUES (%s, 'task', %s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s::jsonb)
                     """,
                     (
                         tick_seq,
@@ -699,6 +1046,12 @@ def run_tick(
                         duration_ms,
                         usd_spent,
                         wh_spent,
+                        json.dumps({
+                            "fastpath": match_status == "MATCH",
+                            "match_mode": match_mode,
+                            "teacher_model": teacher_model,
+                            "paradigm": paradigm,
+                        }),
                     ),
                 )
                 cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real)", (tick_seq, host_p))

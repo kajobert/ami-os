@@ -1,0 +1,16 @@
+[Unit]
+Description=AMI-OS Local Semantic Retina (Qwen3-Embedding-0.6B)
+After=network.target
+
+[Service]
+Type=simple
+User=amios
+Group=amios
+Environment=LD_LIBRARY_PATH=/opt/llama.cpp:/opt/llama.cpp/lib
+ExecStart=/opt/llama.cpp/llama-server -m /var/lib/ami-os/models/Qwen3-Embedding-0.6B-Q8_0.gguf --host 127.0.0.1 --port 8081 --embeddings --pooling last -c 2048 -b 512 -ub 512 -t 4
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

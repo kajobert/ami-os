@@ -115,3 +115,46 @@ def match_pinned_skill(
     if len(matches) > 1:
         return None, "AMBIGUOUS"
     return None, "MISS"
+
+
+_CANON_TYPE = {
+    "str": "str",
+    "string": "str",
+    "int": "int",
+    "integer": "int",
+    "float": "float",
+    "number": "float",
+    "bool": "bool",
+    "boolean": "bool",
+    "list": "list",
+    "array": "list",
+    "dict": "dict",
+    "object": "dict",
+    "null": "null",
+    "none": "null",
+}
+
+
+def _norm_type_spec(spec: Any) -> Any:
+    if isinstance(spec, list):
+        return frozenset(_CANON_TYPE.get(str(x).lower(), str(x).lower()) for x in spec)
+    return _CANON_TYPE.get(str(spec).lower(), str(spec).lower())
+
+
+def schemas_compatible(
+    task_contract: dict[str, Any] | None,
+    skill_contract: dict[str, Any] | None,
+) -> bool:
+    """Return True if skill_contract's input/output schemas match task_contract's non-empty schemas."""
+    tc = task_contract or {}
+    sc = skill_contract or {}
+    for key in ("output_schema", "input_schema"):
+        t_sch = tc.get(key)
+        if isinstance(t_sch, dict) and t_sch:
+            s_sch = sc.get(key)
+            if not isinstance(s_sch, dict) or set(t_sch.keys()) != set(s_sch.keys()):
+                return False
+            for field, t_type in t_sch.items():
+                if _norm_type_spec(t_type) != _norm_type_spec(s_sch[field]):
+                    return False
+    return True

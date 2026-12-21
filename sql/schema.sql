@@ -23,7 +23,7 @@ CREATE TABLE vgl.nodes (
     code            TEXT,
     exec_lang       TEXT CHECK (exec_lang IS NULL OR exec_lang IN ('bash', 'python3', 'sql')),
     payload         JSONB NOT NULL DEFAULT '{}'::jsonb,
-    embedding       vector(1536),
+    embedding       vector(369),
     weight          REAL NOT NULL DEFAULT 1.0,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -36,6 +36,7 @@ CREATE TABLE vgl.nodes (
 CREATE INDEX idx_nodes_kind_status ON vgl.nodes (kind, status);
 CREATE INDEX idx_nodes_slug ON vgl.nodes (slug) WHERE slug IS NOT NULL;
 CREATE INDEX idx_nodes_payload_gin ON vgl.nodes USING gin (payload);
+CREATE INDEX idx_nodes_embedding_hnsw ON vgl.nodes USING hnsw (embedding vector_cosine_ops);
 
 -- 2. Opaque Verifier Secrets (never exposed to Hands / candidate prompts)
 CREATE TABLE vgl.verifier_secrets (
@@ -218,12 +219,13 @@ CREATE TABLE vgl.kernel_state (
     active_generation_hash      TEXT,
     thermal_throttled           BOOLEAN NOT NULL DEFAULT false,
     active_mode                 TEXT NOT NULL DEFAULT 'boot' CHECK (active_mode IN (
-                                    'boot', 'task', 'drive', 'sleep',
+                                    'boot', 'task', 'drive', 'dream', 'sleep',
                                     'decision_blocked', 'budget_halted', 'thermal_paused'
                                 )),
     last_tick_at                TIMESTAMPTZ,
     next_wake_after             TIMESTAMPTZ,
     last_gc_at                  TIMESTAMPTZ,
+    last_dream_at               TIMESTAMPTZ,
     consecutive_decision_errors INT NOT NULL DEFAULT 0,
     updated_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
 );

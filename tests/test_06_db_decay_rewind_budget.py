@@ -247,6 +247,8 @@ class TestDbDecayRewindBudget(unittest.TestCase):
                 self.assertEqual(cur.fetchone()[0], 0)
                 cur.execute("SELECT (payload->>'reuse_count')::int FROM vgl.nodes WHERE id = %s::uuid", (helper_id,))
                 self.assertEqual(cur.fetchone()[0], 1)
+                cur.execute("SELECT count(*) FROM vgl.edges WHERE src_id = %s::uuid AND dst_id = %s::uuid AND rel = 'CALLS_SKILL'", (caller_id, caller_id))
+                self.assertEqual(cur.fetchone()[0], 0)
 
                 cur.execute((ROOT / "sql" / "seeds" / "genesis_seed.sql").read_text(encoding="utf-8"))
                 cur.execute((ROOT / "sql" / "seeds" / "school_wave1.sql").read_text(encoding="utf-8"))
