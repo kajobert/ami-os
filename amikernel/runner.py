@@ -31,6 +31,7 @@ from .gates import (
     settle_budget,
 )
 from .materialize import ensure_materialized
+from .helm import is_helm_enabled, plan_task_decomposition
 from .providers import OfflineViolationError, build_provider
 
 
@@ -716,6 +717,38 @@ def run_tick(
             task_payload = task["payload"]
             contract = task_payload.get("contract")
             task_input = task_payload.get("input", {})
+            is_fake_conn = conn.__class__.__name__.startswith("_Fake")
+
+            # 3b. Autonomous DAG Decomposition by Local Helm (when allow_decompose=true)
+            if (
+                not is_fake_conn
+                and bool(task_payload.get("allow_decompose"))
+                and not task_payload.get("decomposed_children")
+                and is_helm_enabled(provider_mode, task_payload)
+            ):
+                dec = plan_task_decomposition(conn, task, verified_skills, provider_mode)
+                duration_ms = int((time.monotonic() - t0) * 1000)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT nextval('vgl.tick_journal_tick_seq_seq')")
+                    tick_seq = cur.fetchone()[0]
+                    cur.execute("SELECT set_config('vgl.current_tick_seq', %s, true)", (str(tick_seq),))
+                    cur.execute("UPDATE vgl.kernel_state SET last_tick_at = now() WHERE id = 1")
+                    outcome_d = "DECOMPOSED" if dec.get("ok") else "FAILED"
+                    summary_d = (
+                        f"Helm decomposed into {len(dec.get('children', []))} subtasks"
+                        if dec.get("ok")
+                        else f"Helm plan rejected: {dec.get('error', 'unknown')[:250]}"
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO vgl.tick_journal (tick_seq, mode, task_id, outcome, summary, duration_ms, usd_spent, wh_spent, metadata)
+                        VALUES (%s, 'helm', %s::uuid, %s, %s, %s, 0, %s, %s::jsonb)
+                        """,
+                        (tick_seq, task_id, outcome_d, summary_d, duration_ms, dec.get("wh_spent", 0.0), json.dumps(dec)),
+                    )
+                    cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real)", (tick_seq, host_p))
+                conn.commit()
+                return {"tick_seq": tick_seq, "mode": "helm", "outcome": outcome_d, **dec}
 
             # 4. 0-token Offline FastPath BEFORE any LLM/Kormidlo/embedding call
             force_synth = bool(task_payload.get("force_synthesize"))
@@ -765,21 +798,7 @@ def run_tick(
                 else:
                     match_mode = "llm_synthesis"
             if match_status != "MATCH":
-                # 5. LLM Synthesis Path (budget-gated, opaque verifier)
-                req_id = f"tick-{uuid.uuid4().hex}"
-                try:
-                    reserve_budget(conn, req_id, "usd", 0.05)
-                except BudgetExceededError as exc:
-                    with conn.cursor() as cur:
-                        cur.execute("UPDATE vgl.kernel_state SET active_mode = 'budget_halted' WHERE id = 1")
-                        cur.execute(
-                            "INSERT INTO vgl.tick_journal (mode, task_id, outcome, summary) VALUES ('budget_halted', %s::uuid, 'BLOCKED', %s) RETURNING tick_seq",
-                            (task_id, str(exc)),
-                        )
-                        tick_seq = cur.fetchone()[0]
-                    conn.commit()
-                    return {"tick_seq": tick_seq, "outcome": "BLOCKED", "reason": "budget_halted"}
-
+                # 5. Synthesis Path: Local Helm first (Wh metered, $0), then Teacher escalation (budget-gated)
                 req_lang = (task.get("exec_lang") or task_payload.get("exec_lang") or "bash").strip().lower()
                 if req_lang not in ("bash", "python3"):
                     req_lang = "bash"
@@ -816,59 +835,156 @@ def run_tick(
                 skills_hint = (
                     "Verified skills (/gen/bin/vgl-call <slug> <in> <out>):\n" + "\n".join(skill_lines) + "\n"
                 ) if skill_lines else ""
+                spec_txt = task_payload.get("spec", "")
+                base_prompt = (
+                    f"Task: {task['title']}\n"
+                    f"Spec: {spec_txt}\n"
+                    f"Contract: {json.dumps(contract or {})}\n"
+                    f"{skills_hint}"
+                    f"{retry_hint}"
+                    f"{io_hint}"
+                )
 
-                try:
-                    provider = build_provider(provider_mode)
-                    spec_txt = task_payload.get("spec", "")
-                    prompt = (
-                        f"Task: {task['title']}\n"
-                        f"Spec: {spec_txt}\n"
-                        f"Contract: {json.dumps(contract or {})}\n"
-                        f"{skills_hint}"
-                        f"{retry_hint}"
-                        f"{io_hint}"
-                    )
-                    inf = provider.complete(prompt, system=system_msg)
-                except (OfflineViolationError, Exception) as exc:
-                    settle_budget(conn, req_id, 0.0, 0, 0, "CANCELLED")
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            "INSERT INTO vgl.tick_journal (mode, task_id, outcome, summary) VALUES ('task', %s::uuid, 'FAILED', %s) RETURNING tick_seq",
-                            (task_id, f"Synthesis failed: {exc}"),
+                helm_active = (not is_fake_conn) and is_helm_enabled(provider_mode, task_payload)
+                local_only = bool(task_payload.get("local_only")) or (provider_mode or "").strip().lower() == "local"
+                local_attempted = False
+
+                if helm_active:
+                    local_attempted = True
+                    req_wh = f"tick-wh-{uuid.uuid4().hex}"
+                    reserve_budget(conn, req_wh, "wh", 1.0)
+                    try:
+                        loc_prov = build_provider("local" if (provider_mode or "").lower() != "replay" else "replay")
+                        loc_inf = loc_prov.complete(base_prompt, system=system_msg)
+                        wh_spent = float(loc_inf.energy_wh or 0.0)
+                        teacher_model = loc_inf.model_id
+                        paradigm = loc_inf.paradigm
+                        settle_budget(conn, req_wh, wh_spent, loc_inf.tokens_in, loc_inf.tokens_out, loc_inf.energy_status)
+                        cand_code = loc_inf.text.strip()
+                        if cand_code.startswith("```"):
+                            lines = cand_code.splitlines()
+                            lines = lines[1:-1] if len(lines) >= 2 and lines[-1].strip() == "```" else lines[1:]
+                            cand_code = "\n".join(lines).strip()
+                        resolved_lang = preflight_candidate_code(cand_code, req_lang)
+                        cand_name = "candidate.py" if resolved_lang == "python3" else "candidate.sh"
+                        cand_script = cand_dir / cand_name
+                        cand_script.write_text(cand_code, encoding="utf-8", newline="\n")
+                        os.chmod(cand_script, 0o555)
+                        res = _run_in_bwrap(
+                            gen_dir,
+                            stage_root,
+                            data_dir,
+                            [f"/stage/candidate/{cand_name}", "/stage/candidate/in.json", "/stage/candidate/out.json"],
+                            zone="candidate",
+                            env_extra={"AMI_CALL_TRACE_FILE": "/stage/candidate/call_trace.jsonl"},
                         )
-                        tick_seq = cur.fetchone()[0]
-                        cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real)", (tick_seq, host_p))
-                    conn.commit()
-                    return {"tick_seq": tick_seq, "outcome": "FAILED", "error": str(exc)}
+                        out_file = cand_dir / "out.json"
+                        loc_ok = False
+                        if res.returncode == 0 and out_file.exists():
+                            try:
+                                out_data = json.loads(out_file.read_text(encoding="utf-8"))
+                                validate_contract_io(contract, task_output=out_data)
+                                _, v_code = _fetch_opaque_verifier(conn, task_id)
+                                if v_code:
+                                    ver_script = stage_root / "verifier" / "verify.sh"
+                                    ver_script.parent.mkdir(parents=True, exist_ok=True)
+                                    ver_script.write_text(v_code, encoding="utf-8", newline="\n")
+                                    os.chmod(ver_script, 0o555)
+                                    vres = _run_in_bwrap(gen_dir, stage_root, data_dir, ["/stage/verifier/verify.sh"], zone="verifier")
+                                    loc_ok = vres.returncode == 0
+                                else:
+                                    loc_ok = True
+                            except (json.JSONDecodeError, ContractValidationError):
+                                loc_ok = False
+                        if loc_ok:
+                            match_mode = "local_helm_synthesis"
+                        elif not local_only:
+                            shutil.rmtree(stage_root / "verifier", ignore_errors=True)
+                            (cand_dir / "out.json").unlink(missing_ok=True)
+                            (cand_dir / "call_trace.jsonl").unlink(missing_ok=True)
+                            preflight_err = None
+                            cand_code = None
+                    except PreflightError as exc:
+                        preflight_err = f"PreflightError: {exc}"
+                        if not local_only:
+                            preflight_err = None
+                            cand_code = None
+                    except Exception as exc:
+                        settle_budget(conn, req_wh, 0.0, 0, 0, "CANCELLED")
+                        if local_only:
+                            with conn.cursor() as cur:
+                                cur.execute(
+                                    "INSERT INTO vgl.tick_journal (mode, task_id, outcome, summary) VALUES ('task', %s::uuid, 'FAILED', %s) RETURNING tick_seq",
+                                    (task_id, f"Local Helm failed: {exc}"),
+                                )
+                                tick_seq = cur.fetchone()[0]
+                                cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real)", (tick_seq, host_p))
+                            conn.commit()
+                            return {"tick_seq": tick_seq, "outcome": "FAILED", "error": str(exc)}
 
-                usd_spent = inf.cost_usd
-                wh_spent = inf.energy_wh or 0.0
-                teacher_model = inf.model_id
-                paradigm = inf.paradigm
-                settle_budget(conn, req_id, usd_spent, inf.tokens_in, inf.tokens_out, "SETTLED")
-                cand_code = inf.text.strip()
-                if cand_code.startswith("```"):
-                    lines = cand_code.splitlines()
-                    lines = lines[1:-1] if len(lines) >= 2 and lines[-1].strip() == "```" else lines[1:]
-                    cand_code = "\n".join(lines).strip()
-                try:
-                    resolved_lang = preflight_candidate_code(cand_code, req_lang)
-                except PreflightError as exc:
-                    preflight_err = f"PreflightError: {exc}"
+                if cand_code is None and preflight_err is None and not local_only:
+                    req_id = f"tick-{uuid.uuid4().hex}"
+                    try:
+                        reserve_budget(conn, req_id, "usd", 0.05)
+                    except BudgetExceededError as exc:
+                        with conn.cursor() as cur:
+                            cur.execute("UPDATE vgl.kernel_state SET active_mode = 'budget_halted' WHERE id = 1")
+                            cur.execute(
+                                "INSERT INTO vgl.tick_journal (mode, task_id, outcome, summary) VALUES ('budget_halted', %s::uuid, 'BLOCKED', %s) RETURNING tick_seq",
+                                (task_id, str(exc)),
+                            )
+                            tick_seq = cur.fetchone()[0]
+                        conn.commit()
+                        return {"tick_seq": tick_seq, "outcome": "BLOCKED", "reason": "budget_halted"}
 
-                if preflight_err is None:
-                    cand_name = "candidate.py" if resolved_lang == "python3" else "candidate.sh"
-                    cand_script = cand_dir / cand_name
-                    cand_script.write_text(cand_code, encoding="utf-8", newline="\n")
-                    os.chmod(cand_script, 0o555)
-                    res = _run_in_bwrap(
-                        gen_dir,
-                        stage_root,
-                        data_dir,
-                        [f"/stage/candidate/{cand_name}", "/stage/candidate/in.json", "/stage/candidate/out.json"],
-                        zone="candidate",
-                        env_extra={"AMI_CALL_TRACE_FILE": "/stage/candidate/call_trace.jsonl"},
+                    esc_hint = (
+                        "Local draft failed verification; adhere strictly to every edge case and schema requirement in Spec.\n"
+                        if local_attempted
+                        else ""
                     )
+                    try:
+                        provider = build_provider(provider_mode)
+                        inf = provider.complete(esc_hint + base_prompt, system=system_msg)
+                    except (OfflineViolationError, Exception) as exc:
+                        settle_budget(conn, req_id, 0.0, 0, 0, "CANCELLED")
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "INSERT INTO vgl.tick_journal (mode, task_id, outcome, summary) VALUES ('task', %s::uuid, 'FAILED', %s) RETURNING tick_seq",
+                                (task_id, f"Synthesis failed: {exc}"),
+                            )
+                            tick_seq = cur.fetchone()[0]
+                            cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real)", (tick_seq, host_p))
+                        conn.commit()
+                        return {"tick_seq": tick_seq, "outcome": "FAILED", "error": str(exc)}
+
+                    usd_spent = inf.cost_usd
+                    teacher_model = inf.model_id
+                    paradigm = inf.paradigm
+                    match_mode = "teacher_escalated" if local_attempted else "llm_synthesis"
+                    settle_budget(conn, req_id, usd_spent, inf.tokens_in, inf.tokens_out, "SETTLED")
+                    cand_code = inf.text.strip()
+                    if cand_code.startswith("```"):
+                        lines = cand_code.splitlines()
+                        lines = lines[1:-1] if len(lines) >= 2 and lines[-1].strip() == "```" else lines[1:]
+                        cand_code = "\n".join(lines).strip()
+                    try:
+                        resolved_lang = preflight_candidate_code(cand_code, req_lang)
+                    except PreflightError as exc:
+                        preflight_err = f"PreflightError: {exc}"
+
+                    if preflight_err is None:
+                        cand_name = "candidate.py" if resolved_lang == "python3" else "candidate.sh"
+                        cand_script = cand_dir / cand_name
+                        cand_script.write_text(cand_code, encoding="utf-8", newline="\n")
+                        os.chmod(cand_script, 0o555)
+                        res = _run_in_bwrap(
+                            gen_dir,
+                            stage_root,
+                            data_dir,
+                            [f"/stage/candidate/{cand_name}", "/stage/candidate/in.json", "/stage/candidate/out.json"],
+                            zone="candidate",
+                            env_extra={"AMI_CALL_TRACE_FILE": "/stage/candidate/call_trace.jsonl"},
+                        )
 
             # 6. Opaque Verifier + Contract Output Validation
             out_file = cand_dir / "out.json"

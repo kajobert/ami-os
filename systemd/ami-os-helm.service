@@ -1,0 +1,16 @@
+[Unit]
+Description=AMI-OS Local Helm (Qwen3-4B-Instruct-2507)
+After=network.target
+
+[Service]
+Type=simple
+User=amios
+Group=amios
+Environment=LD_LIBRARY_PATH=/opt/llama.cpp:/opt/llama.cpp/lib
+ExecStart=/opt/llama.cpp/llama-server -m /var/lib/ami-os/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf --host 127.0.0.1 --port 8080 -c 4096 -b 512 -ub 512 -t 8 --temp 0.1
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

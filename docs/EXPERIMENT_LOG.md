@@ -38,3 +38,11 @@ All entries are indexed by No-SemVer Genesis coordinates: `(Genesis 2026-12-19, 
 - **Kernel SLOC:** `2,800 / 3,690` pure SLOC (`31/31` unit & integration tests passing on `amios_test`, `13/13` replay benchmark passing).
 - **Local Semantic Retina:** Deployed `Qwen3-Embedding-0.6B-Q8_0.gguf` via `llama-server` (`ami-os-embed.service` on `127.0.0.1:8081`, ~30 ms latency), migrated `vgl.nodes.embedding` to `vector(369)` with HNSW index, backfilled `84/84` existing nodes, fixed `CALLS_SKILL` self-edge loop, and added `teacher_model`/`paradigm` birth-certificate metadata + `mode='dream'` (max 1x/24h, 0-token offline consolidation).
 - **Wave 2 (`sql/seeds/school_wave2.sql`):** Seeded Classes 4–6 (`7` tasks); first task `school.c4.metric_series_rollup` (`#213`) verified live (`$0.001740`, `openai/gpt-5.4-mini`, `verified_skills = 17`, `pending_tasks = 6`).
+
+## Day 3 Wave 2 Graduation & Wave 3 Launch: Local Helm (`Qwen3-4B-Instruct-2507`) + `Wh` Metering + DAG Decomposition (2026-12-21, Legion Go)
+
+- **Wave 2 Graduation (`#213`–`#221`):** All `7/7` Wave 2 tasks reached `VERIFIED` (`$0.006764` total Wave 2 spend, `0` failures). `school.c4.associative_recall_unkeyed` (`#214`) and `school.c6.post_dream_associative_graduation` (`#221`) solved in **0 tokens** via `associative_vgl` (`262 ms`, `226 ms`). `mode='dream'` (`#219`, `575 ms`, `$0.000000`) benchmarked competing `ops.anomaly_zscore@v1` skills, promoted `skill.school.c5.window_anomaly_fast` (`35 ms`, `weight = 1.25`), and archived `skill.school.c5.window_anomaly_naive` (`444 ms`).
+- **Wave 3 Architecture (`amikernel/helm.py`, `amikernel/providers.py`, `sql/seeds/school_wave3.sql`):**
+  - Added Local Helm (`Kormidlo`) on `127.0.0.1:8080` (`ami-os-helm.service`, `Qwen3-4B-Instruct-2507-Q4_K_M.gguf`) for `$0.000000` local-first synthesis, autonomous VGL DAG decomposition (`DECOMPOSES_TO` + `DEPENDS_ON`), cycle/injection plan validation (`consecutive_decision_errors` -> `decision_blocked`), and selective teacher escalation.
+  - Upgraded `LocalProvider` energy metering with RAPL `max_energy_range_uj` wraparound handling and `hwmon` PPT fallback (`wh_spent` settled in `vgl.budget_ledger`).
+  - Seeded Classes 7–9 (`sql/seeds/school_wave3.sql`, `7` tasks culminating in `school.c9.sovereign_graduation_capstone`).

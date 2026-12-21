@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
@@ -165,19 +166,64 @@ class OpenRouterProvider(InferenceProvider):
         )
 
 
-def _read_powercap_uj() -> int | None:
-    """Read Intel RAPL energy_uj if available."""
-    rapl = Path("/sys/class/powercap/intel-rapl:0/energy_uj")
+def _read_powercap_state() -> tuple[int | None, int | None]:
+    """Read Intel/AMD RAPL energy_uj and max_energy_range_uj if readable."""
+    base = Path("/sys/class/powercap/intel-rapl:0")
     try:
-        if rapl.exists():
-            return int(rapl.read_text(encoding="utf-8").strip())
-    except OSError:
-        pass
+        ej = int((base / "energy_uj").read_text(encoding="utf-8").strip())
+        mx = int((base / "max_energy_range_uj").read_text(encoding="utf-8").strip())
+        return ej, mx
+    except (OSError, ValueError):
+        return None, None
+
+
+def _read_hwmon_power_uw() -> int | None:
+    """Read first readable hwmon power1_input or power1_average in microwatts."""
+    for name in ("power1_input", "power1_average"):
+        for p in sorted(Path("/sys/class/hwmon").glob(f"hwmon*/{name}")):
+            try:
+                val = int(p.read_text(encoding="utf-8").strip())
+                if val > 0:
+                    return val
+            except (OSError, ValueError):
+                continue
     return None
 
 
+def _compute_energy_wh(
+    uj0: int | None,
+    uj1: int | None,
+    max_uj: int | None,
+    uw0: int | None,
+    uw1: int | None,
+    dt_s: float,
+) -> tuple[float | None, str]:
+    """Compute energy in Wh with RAPL wraparound handling and hwmon PPT fallback."""
+    rapl_wh: float | None = None
+    if uj0 is not None and uj1 is not None and dt_s < 4.0:
+        delta = (uj1 - uj0) if uj1 >= uj0 else ((max_uj - uj0 + uj1) if max_uj and max_uj > uj0 else 0)
+        if delta > 0:
+            rapl_wh = round(delta / 3_600_000_000.0, 6)
+
+    hwmon_wh: float | None = None
+    if (uw0 or uw1) and dt_s > 0.0:
+        w0 = (uw0 if uw0 is not None else uw1) or 0
+        w1 = (uw1 if uw1 is not None else uw0) or 0
+        avg_w = (w0 + w1) / 2_000_000.0
+        if avg_w > 0.0:
+            hwmon_wh = round((avg_w * dt_s) / 3600.0, 6)
+
+    if rapl_wh is not None and rapl_wh > 0.0:
+        if hwmon_wh is not None and rapl_wh > hwmon_wh * 2.5:
+            return hwmon_wh, "SETTLED"
+        return rapl_wh, "SETTLED"
+    if hwmon_wh is not None and hwmon_wh > 0.0:
+        return hwmon_wh, "SETTLED"
+    return None, "UNKNOWN"
+
+
 class LocalProvider(InferenceProvider):
-    """Local OpenAI-compatible inference provider with powercap Wh metering."""
+    """Local OpenAI-compatible inference provider with powercap/hwmon Wh metering."""
 
     def __init__(
         self,
@@ -188,7 +234,7 @@ class LocalProvider(InferenceProvider):
         self.base_url = base_url or os.environ.get(
             "AMI_LOCAL_LLM_URL", "http://127.0.0.1:8080/v1/chat/completions"
         )
-        self.model = model or os.environ.get("AMI_LOCAL_MODEL", "local")
+        self.model = model or os.environ.get("AMI_LOCAL_MODEL", "qwen3-4b-instruct")
         self.timeout_s = timeout_s
 
     def complete(
@@ -198,7 +244,9 @@ class LocalProvider(InferenceProvider):
         json_mode: bool = False,
         max_tokens: int = 1024,
     ) -> InferenceResult:
-        uj_before = _read_powercap_uj()
+        t0 = time.monotonic()
+        uj0, max_uj = _read_powercap_state()
+        uw0 = _read_hwmon_power_uw()
         messages = []
         if system:
             messages.append({"role": "system", "content": system})
@@ -209,6 +257,8 @@ class LocalProvider(InferenceProvider):
             "messages": messages,
             "max_tokens": max_tokens,
         }
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
         req = urllib.request.Request(
             self.base_url,
             data=json.dumps(body).encode("utf-8"),
@@ -218,12 +268,10 @@ class LocalProvider(InferenceProvider):
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
-        uj_after = _read_powercap_uj()
-        energy_wh: float | None = None
-        energy_status = "UNKNOWN"
-        if uj_before is not None and uj_after is not None and uj_after >= uj_before:
-            energy_wh = (uj_after - uj_before) / 3_600_000_000.0
-            energy_status = "SETTLED"
+        dt_s = max(0.0, time.monotonic() - t0)
+        uj1, _ = _read_powercap_state()
+        uw1 = _read_hwmon_power_uw()
+        energy_wh, energy_status = _compute_energy_wh(uj0, uj1, max_uj, uw0, uw1, dt_s)
 
         text = data["choices"][0]["message"]["content"]
         usage = data.get("usage") or {}

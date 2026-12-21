@@ -1,7 +1,7 @@
 [Unit]
 Description=AMI-OS Kernel Tick
-After=network-online.target postgresql.service
-Wants=network-online.target
+After=network-online.target postgresql.service ami-os-embed.service ami-os-helm.service
+Wants=network-online.target ami-os-embed.service ami-os-helm.service
 
 [Service]
 Type=oneshot
@@ -10,6 +10,8 @@ Group=amios
 WorkingDirectory=/opt/ami-os
 Environment=AMI_STATE_DIR=/var/lib/ami-os
 Environment=AMI_PROVIDER_MODE=openrouter
+Environment=AMI_HELM_MODE=auto
+Environment=AMI_LOCAL_MODEL=qwen3-4b-instruct-2507-q4_k_m
 Environment=AMI_DB_DSN=dbname=amios user=amios
 Environment=AMI_OPENROUTER_KEY_FILE=/etc/ami-os/openrouter.key
 ExecStart=/opt/ami-os/amikernel/tick.sh
