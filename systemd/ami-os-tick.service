@@ -11,6 +11,7 @@ WorkingDirectory=/opt/ami-os
 Environment=AMI_STATE_DIR=/var/lib/ami-os
 Environment=AMI_PROVIDER_MODE=openrouter
 Environment=AMI_HELM_MODE=auto
+Environment=AMI_LOCAL_LLM_URL=http://127.0.0.1:8082/v1/chat/completions
 Environment=AMI_LOCAL_MODEL=qwen3-4b-instruct-2507-q4_k_m
 Environment=AMI_DB_DSN=dbname=amios user=amios
 Environment=AMI_OPENROUTER_KEY_FILE=/etc/ami-os/openrouter.key
