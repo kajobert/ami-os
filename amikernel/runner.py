@@ -810,16 +810,16 @@ def run_tick(
                 ) if (fail_count > 0 and last_err) else ""
                 if req_lang == "python3":
                     io_hint = (
-                        "Input file: sys.argv[1] (/stage/candidate/in.json)\n"
-                        "Write valid JSON output to: sys.argv[2] (/stage/candidate/out.json)\n"
-                        "Return ONLY a python3 script starting with #!/usr/bin/env python3."
+                        "ABI: import json, sys at top. sys.argv[1] (/stage/candidate/in.json) and sys.argv[2] (/stage/candidate/out.json) are FILE PATHS, not raw JSON strings.\n"
+                        "Read with open(sys.argv[1], 'r', encoding='utf-8') and write JSON with open(sys.argv[2], 'w', encoding='utf-8').\n"
+                        "Return ONLY a concise python3 script (<= 3500 chars, no long comments) starting with #!/usr/bin/env python3."
                     )
                     system_msg = "You are AMI-OS Hands. Output only executable python3 code starting with #!/usr/bin/env python3 (no markdown fences)."
                 else:
                     io_hint = (
-                        "Input file: $1 (/stage/candidate/in.json)\n"
-                        "Write valid JSON output to: $2 (/stage/candidate/out.json)\n"
-                        "Return ONLY an executable script starting with #!/usr/bin/env bash (or #!/usr/bin/env python3 if no shell composition is needed)."
+                        "ABI: $1 (/stage/candidate/in.json) and $2 (/stage/candidate/out.json) are FILE PATHS, not raw JSON strings.\n"
+                        "Write valid JSON output to file path $2.\n"
+                        "Return ONLY a concise executable script (<= 3500 chars) starting with #!/usr/bin/env bash (or #!/usr/bin/env python3 with import json, sys if no shell composition is needed)."
                     )
                     system_msg = "You are AMI-OS Hands. Output only executable script code starting with #! (no markdown fences)."
 
