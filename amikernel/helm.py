@@ -190,11 +190,11 @@ def plan_task_decomposition(
                     "INSERT INTO vgl.edges (src_id, dst_id, rel) VALUES (%s::uuid, %s::uuid, 'DEPENDS_ON') ON CONFLICT DO NOTHING",
                     (cid, child_ids[dep_i]),
                 )
-        final_spec = str(plan.get("final_spec") or tp.get("spec") or "").strip()
+        final_spec = str(plan.get("final_spec") or "").strip()
         cur.execute(
             """
             UPDATE vgl.nodes
-            SET payload = payload || jsonb_build_object('decomposed_children', %s::jsonb, 'spec', %s::text),
+            SET payload = payload || jsonb_build_object('decomposed_children', %s::jsonb, 'final_spec', %s::text),
                 updated_at = now()
             WHERE id = %s::uuid
             """,
