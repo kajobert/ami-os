@@ -888,6 +888,7 @@ def run_tick(
                                 if v_code:
                                     ver_script = stage_root / "verifier" / "verify.sh"
                                     ver_script.parent.mkdir(parents=True, exist_ok=True)
+                                    ver_script.unlink(missing_ok=True)
                                     ver_script.write_text(v_code, encoding="utf-8", newline="\n")
                                     os.chmod(ver_script, 0o555)
                                     vres = _run_in_bwrap(gen_dir, stage_root, data_dir, ["/stage/verifier/verify.sh"], zone="verifier")
@@ -1009,6 +1010,7 @@ def run_tick(
                     if verify_code:
                         ver_script = stage_root / "verifier" / "verify.sh"
                         ver_script.parent.mkdir(parents=True, exist_ok=True)
+                        ver_script.unlink(missing_ok=True)
                         ver_script.write_text(verify_code, encoding="utf-8", newline="\n")
                         os.chmod(ver_script, 0o555)
                         vres = _run_in_bwrap(
