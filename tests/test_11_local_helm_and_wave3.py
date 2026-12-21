@@ -108,8 +108,8 @@ class TestLocalHelmAndWave3(unittest.TestCase):
                 cur.execute("INSERT INTO vgl.nodes (kind, slug, title, status) VALUES ('verifier', 'ver.parent', 'V', 'active') RETURNING id")
                 vid = cur.fetchone()[0]
                 cur.execute(
-                    "INSERT INTO vgl.verifier_secrets (verifier_id, verify_code) VALUES (%s, '#!/usr/bin/env bash\npython3 -c \"import json; assert json.load(open(\x27/stage/candidate/out.json\x27))=={\x27x\x27:42}\"')",
-                    (vid,),
+                    "INSERT INTO vgl.verifier_secrets (verifier_id, verify_code) VALUES (%s, %s)",
+                    (vid, "#!/usr/bin/env bash\npython3 -c 'import json; assert json.load(open(\"/stage/candidate/out.json\"))=={\"x\":42}'\n"),
                 )
                 cur.execute("INSERT INTO vgl.edges (src_id, dst_id, rel) VALUES (%s, %s, 'VERIFIED_BY')", (pid, vid))
             conn.commit()
