@@ -133,6 +133,11 @@ class TestLocalHelmAndWave3(unittest.TestCase):
             r2 = run_tick(dsn=get_test_dsn(), state_dir=tmp_dir, provider_mode="replay")
             self.assertEqual(r2["outcome"], "VERIFIED")
             self.assertTrue(r2["fastpath"])
+            fixture.write_text(
+                json.dumps({"text": parent_script, "energy_wh": 0.003, "energy_status": "SETTLED"}) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
             r3 = run_tick(dsn=get_test_dsn(), state_dir=tmp_dir, provider_mode="replay")
             self.assertEqual(r3["outcome"], "VERIFIED")
         finally:
