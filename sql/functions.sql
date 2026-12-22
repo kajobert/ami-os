@@ -12,6 +12,7 @@ DECLARE
     v_last_gc TIMESTAMPTZ;
     v_now TIMESTAMPTZ := now();
     v_decayed INT := 0;
+    v_decayed_nodes INT := 0;
     v_archived INT := 0;
     v_lambda REAL;
 BEGIN
@@ -31,13 +32,32 @@ BEGIN
     )
     SELECT count(*) INTO v_decayed FROM updated;
 
-    -- Archive low-weight skills/facts/episodes unless protected by active dependencies
+    -- Decay unused non-pinned skill/fact/episode node weights
+    WITH n_updated AS (
+        UPDATE vgl.nodes n
+        SET weight = GREATEST(
+            0.001::REAL,
+            (n.weight::DOUBLE PRECISION * exp(GREATEST(-50.0, -v_lambda::DOUBLE PRECISION * EXTRACT(EPOCH FROM (v_now - GREATEST(n.last_used_at, v_last_gc)))::DOUBLE PRECISION / 3600.0)))::REAL
+        )
+        WHERE n.kind IN ('skill', 'fact', 'episode')
+          AND n.status IN ('active', 'verified')
+          AND COALESCE((n.payload->>'reuse_count')::int, 0) = 0
+          AND COALESCE((n.payload->>'pinned')::boolean, false) = false
+          AND GREATEST(n.last_used_at, v_last_gc) < v_now
+        RETURNING 1
+    )
+    SELECT count(*) INTO v_decayed_nodes FROM n_updated;
+
+    -- Archive low-weight skills/facts/episodes unless protected by active callers or open tasks
     WITH protected AS (
         SELECT DISTINCT e.dst_id AS node_id
         FROM vgl.edges e
         JOIN vgl.nodes src ON src.id = e.src_id
-        WHERE e.rel IN ('CALLS_SKILL', 'DEPENDS_ON', 'SOLVED_BY')
-          AND src.status <> 'archived'
+        WHERE (
+            (e.rel = 'CALLS_SKILL' AND src.status <> 'archived')
+            OR (e.rel = 'DEPENDS_ON' AND src.status IN ('active', 'pending', 'running', 'failed', 'blocked'))
+            OR (e.rel = 'SOLVED_BY' AND src.kind = 'task' AND src.status IN ('pending', 'running', 'failed', 'blocked'))
+        )
     ),
     archived AS (
         UPDATE vgl.nodes n
@@ -56,6 +76,7 @@ BEGIN
 
     RETURN jsonb_build_object(
         'decayed_edges', v_decayed,
+        'decayed_nodes', v_decayed_nodes,
         'archived_nodes', v_archived,
         'gc_at', v_now
     );

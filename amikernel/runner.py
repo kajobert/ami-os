@@ -231,6 +231,36 @@ def _record_calls_skill_dag(
                     )
 
 
+def _read_homeostasis(conn: Any) -> dict[str, float]:
+    """Read latest closed-loop hormone levels from vgl.homeostasis_log."""
+    defaults = {
+        "a_stress": 0.0,
+        "satya_trust": 1.0,
+        "fatigue": 0.0,
+        "kaizen_drive": 0.0,
+        "growth_credit": 0.0,
+    }
+    if conn.__class__.__name__.startswith("_Fake"):
+        return defaults
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT a_stress, satya_trust, fatigue, kaizen_drive, growth_credit FROM vgl.v_homeostasis_latest"
+            )
+            row = cur.fetchone()
+        if not row:
+            return defaults
+        return {
+            "a_stress": float(row[0] or 0.0),
+            "satya_trust": float(row[1] or 0.0),
+            "fatigue": float(row[2] or 0.0),
+            "kaizen_drive": float(row[3] or 0.0),
+            "growth_credit": float(row[4] or 0.0),
+        }
+    except Exception:
+        return defaults
+
+
 def _reverify_oldest_skill(
     conn: psycopg.Connection,
     gen_dir: Path,
@@ -238,11 +268,13 @@ def _reverify_oldest_skill(
     data_dir: Path,
     host_p: float,
     t0: float,
+    interval_hours: int = 6,
 ) -> dict[str, Any] | None:
-    """Run 0-token periodic bwrap re-verification on the stalest verified skill (max 1x/6h)."""
+    """Run 0-token periodic bwrap re-verification on the stalest verified skill."""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT 1 FROM vgl.tick_journal WHERE mode = 'drive' AND created_at >= now() - interval '6 hours' LIMIT 1"
+            "SELECT 1 FROM vgl.tick_journal WHERE mode = 'drive' AND created_at >= now() - make_interval(hours => %s) LIMIT 1",
+            (int(interval_hours),),
         )
         if cur.fetchone():
             return None
@@ -396,7 +428,14 @@ def _try_associative_fastpath(
 
     by_id = {s["id"]: s for s in verified_skills}
     c_name = contract.get("name")
-    min_cos = 0.18 if contract.get("output_schema") else 0.60
+    h = _read_homeostasis(conn)
+    base_cos = 0.18 if contract.get("output_schema") else 0.60
+    if h["a_stress"] > 0.35 or h["satya_trust"] < 0.45:
+        min_cos = min(0.85, base_cos + 0.10)
+    elif h["a_stress"] < 0.15 and h["kaizen_drive"] > 0.25:
+        min_cos = max(0.10, base_cos - 0.06)
+    else:
+        min_cos = base_cos
     candidates: list[dict[str, Any]] = []
     for r in rows:
         sid, _, s_payload, cos_sim = r[0], r[1], (r[2] or {}), float(r[3] or 0.0)
@@ -628,9 +667,194 @@ def _run_dream_consolidation(
                 json.dumps({"archived": archived_count, "backfilled_embeddings": backfilled}),
             ),
         )
-        cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real)", (tick_seq, host_p))
+        cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real, %s::double precision)", (tick_seq, host_p, -0.15))
     conn.commit()
     return {"tick_seq": tick_seq, "mode": "dream", "outcome": "VERIFIED", "archived": archived_count}
+
+
+def _run_kaizen_cycle(
+    conn: Any,
+    s_dir: Path,
+    gen_dir: Path,
+    stage_root: Path,
+    data_dir: Path,
+    host_p: float,
+    t0: float,
+    provider_mode: str | None,
+    hormones: dict[str, float],
+) -> dict[str, Any] | None:
+    """Endogenous local self-optimization tick gated by homeostasis (spends growth_credit & Wh, $0 USD)."""
+    if conn.__class__.__name__.startswith("_Fake"):
+        return None
+    if (
+        hormones["a_stress"] >= 0.20
+        or hormones["fatigue"] >= 0.45
+        or hormones["satya_trust"] < 0.60
+        or hormones["growth_credit"] < 0.60
+    ):
+        return None
+    if not is_helm_enabled(provider_mode, {}):
+        return None
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM vgl.kernel_state WHERE id = 1 AND last_kaizen_at > now() - interval '4 hours'"
+        )
+        if cur.fetchone():
+            return None
+        cur.execute(
+            """
+            SELECT s.id::text, s.slug, s.exec_lang, s.code, s.payload,
+                   t.id::text, t.payload, vs.verifier_id::text, vs.verify_code
+            FROM vgl.nodes s
+            JOIN vgl.edges sb ON sb.dst_id = s.id AND sb.rel = 'SOLVED_BY'
+            JOIN vgl.nodes t ON t.id = sb.src_id AND t.kind = 'task' AND t.status = 'verified'
+            JOIN vgl.edges vb ON vb.src_id = s.id AND vb.rel = 'VERIFIED_BY'
+            JOIN vgl.verifier_secrets vs ON vs.verifier_id = vb.dst_id
+            WHERE s.kind = 'skill'
+              AND s.status = 'verified'
+              AND s.code IS NOT NULL
+              AND COALESCE(s.payload->'contract'->>'name', '') <> ''
+            ORDER BY (s.payload->>'kaizen_checked_at') ASC NULLS FIRST,
+                     length(s.code) DESC,
+                     s.created_at ASC
+            LIMIT 1
+            """
+        )
+        row = cur.fetchone()
+    if not row:
+        return None
+
+    skill_id, skill_slug, exec_lang, orig_code, s_payload, task_id, t_payload, verifier_id, verify_code = row
+    sp = s_payload or {}
+    tp = t_payload or {}
+    lang = (exec_lang or "python3").strip().lower()
+    if lang not in ("bash", "python3"):
+        lang = "python3"
+    contract = sp.get("contract") or tp.get("contract") or {}
+
+    req_wh = f"kaizen-wh-{uuid.uuid4().hex}"
+    reserve_budget(conn, req_wh, "wh", 1.0)
+    wh_spent = 0.0
+    improved = False
+    new_slug: str | None = None
+    summary = f"Kaizen kept {skill_slug}"
+    try:
+        loc_prov = build_provider("local" if (provider_mode or "").lower() != "replay" else "replay")
+        kaizen_req = (
+            f"Refactor skill '{skill_slug}' ({lang}) to be shorter, faster, and cleaner while preserving exact behavior and contract.\n"
+            f"Contract: {json.dumps(contract)}\n"
+            f"Current code:\n{orig_code[:3200]}\n"
+            f"Return ONLY executable {lang} code starting with #! (no markdown fences)."
+        )
+        inf = loc_prov.complete(kaizen_req, system="You are AMI-OS Kaizen optimizer. Output only executable code starting with #!.")
+        wh_spent = float(inf.energy_wh or 0.0)
+        settle_budget(conn, req_wh, wh_spent, inf.tokens_in, inf.tokens_out, inf.energy_status)
+        cand_code = inf.text.strip()
+        if cand_code.startswith("```"):
+            lines = cand_code.splitlines()
+            lines = lines[1:-1] if len(lines) >= 2 and lines[-1].strip() == "```" else lines[1:]
+            cand_code = "\n".join(lines).strip()
+        if cand_code and cand_code.strip() != (orig_code or "").strip():
+            resolved_lang = preflight_candidate_code(cand_code, lang)
+            cand_dir = stage_root / "candidate"
+            ver_dir = stage_root / "verifier"
+            cand_dir.mkdir(parents=True, exist_ok=True)
+            ver_dir.mkdir(parents=True, exist_ok=True)
+            (cand_dir / "in.json").write_text(json.dumps(tp.get("input", {})), encoding="utf-8", newline="\n")
+            cand_name = "candidate.py" if resolved_lang == "python3" else "candidate.sh"
+            cand_script = cand_dir / cand_name
+            cand_script.write_text(cand_code, encoding="utf-8", newline="\n")
+            os.chmod(cand_script, 0o555)
+            res = _run_in_bwrap(
+                gen_dir,
+                stage_root,
+                data_dir,
+                [f"/stage/candidate/{cand_name}", "/stage/candidate/in.json", "/stage/candidate/out.json"],
+                zone="candidate",
+            )
+            out_file = cand_dir / "out.json"
+            if res.returncode == 0 and out_file.exists():
+                out_data = json.loads(out_file.read_text(encoding="utf-8"))
+                validate_contract_io(contract, task_output=out_data)
+                ver_script = ver_dir / "verify.sh"
+                ver_script.write_text(verify_code, encoding="utf-8", newline="\n")
+                os.chmod(ver_script, 0o555)
+                vres = _run_in_bwrap(gen_dir, stage_root, data_dir, ["/stage/verifier/verify.sh"], zone="verifier")
+                if vres.returncode == 0:
+                    improved = True
+                    with conn.cursor() as cur:
+                        rev = 1
+                        while True:
+                            cand_slug = f"{skill_slug}.k{rev}"
+                            cur.execute("SELECT 1 FROM vgl.nodes WHERE slug = %s", (cand_slug,))
+                            if not cur.fetchone():
+                                new_slug = cand_slug
+                                break
+                            rev += 1
+                        new_payload = {
+                            "contract": contract,
+                            "reuse_count": 0,
+                            "source_task_id": task_id,
+                            "teacher_model": inf.model_id,
+                            "paradigm": inf.paradigm,
+                            "kaizen_parent": skill_slug,
+                        }
+                        cur.execute(
+                            """
+                            INSERT INTO vgl.nodes (kind, slug, title, status, code, exec_lang, payload)
+                            VALUES ('skill', %s, %s, 'verified', %s, %s, %s::jsonb)
+                            RETURNING id::text
+                            """,
+                            (new_slug, f"Kaizen variant of {skill_slug}", cand_code, resolved_lang, json.dumps(new_payload)),
+                        )
+                        new_id = cur.fetchone()[0]
+                        _sync_node_embedding(conn, new_id, "skill", new_slug, f"Kaizen variant of {skill_slug}", new_payload)
+                        cur.execute(
+                            "INSERT INTO vgl.edges (src_id, dst_id, rel) VALUES (%s::uuid, %s::uuid, 'VERIFIED_BY') ON CONFLICT DO NOTHING",
+                            (new_id, verifier_id),
+                        )
+                        cur.execute(
+                            "INSERT INTO vgl.edges (src_id, dst_id, rel) VALUES (%s::uuid, %s::uuid, 'SOLVED_BY') ON CONFLICT DO NOTHING",
+                            (task_id, new_id),
+                        )
+                    summary = f"Kaizen synthesized verified variant {new_slug} ({len(cand_code)} vs {len(orig_code)} chars)"
+    except Exception as exc:
+        if wh_spent == 0.0:
+            settle_budget(conn, req_wh, 0.0, 0, 0, "CANCELLED")
+        summary = f"Kaizen skipped {skill_slug}: {str(exc)[:200]}"
+
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    with conn.cursor() as cur:
+        cur.execute("SELECT nextval('vgl.tick_journal_tick_seq_seq')")
+        tick_seq = cur.fetchone()[0]
+        cur.execute("SELECT set_config('vgl.current_tick_seq', %s, true)", (str(tick_seq),))
+        cur.execute(
+            "UPDATE vgl.nodes SET payload = payload || jsonb_build_object('kaizen_checked_at', now()::text), updated_at = now() WHERE id = %s::uuid",
+            (skill_id,),
+        )
+        cur.execute("UPDATE vgl.kernel_state SET active_mode = 'kaizen', last_kaizen_at = now(), last_tick_at = now() WHERE id = 1")
+        if improved:
+            new_hash, _ = ensure_materialized(s_dir, _fetch_verified_skills(conn))
+            cur.execute("UPDATE vgl.kernel_state SET active_generation_hash = %s WHERE id = 1", (new_hash,))
+        cur.execute(
+            """
+            INSERT INTO vgl.tick_journal (tick_seq, mode, task_id, skill_id, outcome, summary, duration_ms, usd_spent, wh_spent, metadata)
+            VALUES (%s, 'kaizen', %s::uuid, %s::uuid, %s, %s, %s, 0, %s, %s::jsonb)
+            """,
+            (
+                tick_seq,
+                task_id,
+                skill_id,
+                "VERIFIED" if improved else "IDLE",
+                summary,
+                duration_ms,
+                wh_spent,
+                json.dumps({"improved": improved, "new_slug": new_slug, "credit_spent": 0.50}),
+            ),
+        )
+        cur.execute("SELECT vgl.compute_homeostasis_shadow(%s::bigint, %s::real, %s::double precision)", (tick_seq, host_p, -0.50))
+    conn.commit()
+    return {"tick_seq": tick_seq, "mode": "kaizen", "outcome": "VERIFIED" if improved else "IDLE", "improved": improved}
 
 
 def run_tick(
@@ -674,15 +898,27 @@ def run_tick(
                     (manifest_hash,),
                 )
 
-            # 3. Pick next pending task
+            # 3. Pick next pending task (or run hormone-driven maintenance / endogenous kaizen)
             task = _fetch_next_task(conn)
             if not task:
+                hormones = _read_homeostasis(conn)
+                if hormones["fatigue"] > 0.45:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT 1 FROM vgl.kernel_state WHERE id = 1 AND (last_gc_at IS NULL OR last_gc_at <= now() - interval '1 hour')"
+                        )
+                        if cur.fetchone():
+                            cur.execute("SELECT vgl.apply_selection_pressure(72.0, 0.05)")
                 dream_res = _run_dream_consolidation(conn, s_dir, stage_root, data_dir, host_p, t0)
                 if dream_res is not None:
                     return dream_res
-                drive_res = _reverify_oldest_skill(conn, gen_dir, stage_root, data_dir, host_p, t0)
+                drive_interval = 2 if hormones["satya_trust"] < 0.65 else 6
+                drive_res = _reverify_oldest_skill(conn, gen_dir, stage_root, data_dir, host_p, t0, interval_hours=drive_interval)
                 if drive_res is not None:
                     return drive_res
+                kaizen_res = _run_kaizen_cycle(conn, s_dir, gen_dir, stage_root, data_dir, host_p, t0, provider_mode, hormones)
+                if kaizen_res is not None:
+                    return kaizen_res
                 with conn.cursor() as cur:
                     cur.execute(
                         "UPDATE vgl.kernel_state SET active_mode = 'sleep', last_tick_at = now() WHERE id = 1"

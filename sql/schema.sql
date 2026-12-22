@@ -219,13 +219,14 @@ CREATE TABLE vgl.kernel_state (
     active_generation_hash      TEXT,
     thermal_throttled           BOOLEAN NOT NULL DEFAULT false,
     active_mode                 TEXT NOT NULL DEFAULT 'boot' CHECK (active_mode IN (
-                                    'boot', 'task', 'drive', 'dream', 'sleep',
+                                    'boot', 'task', 'drive', 'dream', 'kaizen', 'sleep',
                                     'decision_blocked', 'budget_halted', 'thermal_paused'
                                 )),
     last_tick_at                TIMESTAMPTZ,
     next_wake_after             TIMESTAMPTZ,
     last_gc_at                  TIMESTAMPTZ,
     last_dream_at               TIMESTAMPTZ,
+    last_kaizen_at              TIMESTAMPTZ,
     consecutive_decision_errors INT NOT NULL DEFAULT 0,
     updated_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
 );

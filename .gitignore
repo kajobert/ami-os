@@ -29,3 +29,6 @@ work/
 *.tmp
 *.bak
 scratch/
+
+# Local private worklogs / AI chat transcripts (never publish)
+docs/worklog/
